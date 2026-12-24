@@ -1,0 +1,168 @@
+name: Finaliser DockPilot v2.3.0
+on:
+  push:
+    branches: ['release/v2.3.0']
+permissions:
+  contents: read
+concurrency:
+  group: release-dockpilot-v2.3.0
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Vérifier les binaires de la v2.3.0 et la signature Android
+    if: github.repository == 'CorbetQ/DockPilot' && !github.event.deleted
+    environment: android-signing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Vérifier que seules les étapes de finalisation diffèrent du commit de compilation
+        run: |
+          set -euo pipefail
+          source_commit=4d125b3664f682d2b814c83807a9e079bfbac97d
+          test "$(git rev-parse 'refs/remotes/origin/main^{commit}')" = "$source_commit"
+          git merge-base --is-ancestor "$source_commit" HEAD
+          git diff --exit-code "$source_commit" HEAD -- . ':!.github/v2.3.0/' ':!.github/workflows/release-v230.yml'
+      - name: Contrôler les archives de compilation et appliquer la signature publique
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/v2.3.0/assemble.py
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          cd prepared
+          bash "$GITHUB_WORKSPACE/.github/v2.3.0/verify.sh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-v230
+          path: prepared/
+          if-no-files-found: error
+          retention-days: 2
+
+  sign:
+    name: Signer Windows et attester les fichiers de la v2.3.0
+    needs: verify
+    outputs:
+      test_key: ${{ steps.authenticode.outputs.test_key }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-v230
+      - name: Signature Authenticode et vérifications
+        id: authenticode
+        shell: pwsh
+        env:
+          PFX: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'DockPilot/DockPilot.exe').Path
+          $source = Get-Content release-source.json -Raw | ConvertFrom-Json
+          if ($source.source_commit -ne '4d125b3664f682d2b814c83807a9e079bfbac97d' -or
+              $source.finalization.commit -ne $env:GITHUB_SHA -or
+              (Get-FileHash $exe).Hash -ne $source.windows_unsigned_exe_sha256 -or
+              (Get-FileHash DockPilot-Android-ARM64.apk).Hash -ne $source.android.apk_sha256) {
+            throw 'Fichiers de compilation modifiés'
+          }
+          $real = -not [string]::IsNullOrWhiteSpace($env:PFX)
+          "test_key=$((-not $real).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          if ($real) {
+            $bytes = [Convert]::FromBase64String($env:PFX)
+            $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:PFX_PASSWORD, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
+            if (-not $cert.HasPrivateKey) { throw 'Clé de signature indisponible' }
+            $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { throw "Échec de signature ou horodatage ($($signature.Status))" }
+            'Signature Authenticode vérifiée et horodatée.' >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            $cert = New-SelfSignedCertificate -Subject 'CN=DockPilot Test Build' -Type CodeSigningCert -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddMonths(6)
+            $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
+            'Signature de test auto-signée. Windows ne reconnaîtra pas cet éditeur. Ne pas ajouter le certificat aux autorités de confiance.' | Set-Content DockPilot/SIGNATURE-TEST.txt
+            Get-Content DockPilot/SIGNATURE-TEST.txt >> $env:GITHUB_STEP_SUMMARY
+          }
+          $check = Get-AuthenticodeSignature $exe
+          if ($check.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or $check.Status -in @('HashMismatch','NotSigned','NotSupportedFileFormat')) { throw 'Signature invalide' }
+          $pe = [IO.File]::ReadAllBytes($exe)
+          $table = [BitConverter]::ToInt32($pe,60)+24+112+32
+          $offset = [BitConverter]::ToInt32($pe,$table)
+          $length = [BitConverter]::ToInt32($pe,$offset)
+          $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+          $cms.Decode([byte[]]$pe[($offset+8)..($offset+$length-1)])
+          $cms.CheckSignature($true)
+          $cert.Dispose()
+          $zip = 'DockPilot-Windows-ARM64.zip'
+          Compress-Archive DockPilot -DestinationPath $zip
+          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+          $apk = 'DockPilot-Android-ARM64.apk'
+          $apkDigest = (Get-FileHash $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$apkDigest  $apk" | Add-Content SHA256SUMS.txt -Encoding ascii
+          $sourceDigest = (Get-FileHash release-source.json -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sourceDigest  release-source.json" | Add-Content SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: provenance
+        with:
+          subject-path: |
+            DockPilot/DockPilot.exe
+            DockPilot-Windows-ARM64.zip
+            DockPilot-Android-ARM64.apk
+            release-source.json
+            SHA256SUMS.txt
+      - name: Vérifier la provenance du ZIP, de l’exécutable et de l’APK
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -LiteralPath $env:BUNDLE -Destination 'provenance.jsonl'
+          foreach ($item in @('DockPilot-Windows-ARM64.zip','DockPilot/DockPilot.exe','DockPilot-Android-ARM64.apk','SHA256SUMS.txt','release-source.json')) {
+            gh attestation verify $item --bundle provenance.jsonl --repo $env:GITHUB_REPOSITORY --source-digest $env:GITHUB_SHA --source-ref $env:GITHUB_REF --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/release-v230.yml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DockPilot-distribution
+          path: |
+            DockPilot-Windows-ARM64.zip
+            DockPilot-Android-ARM64.apk
+            SHA256SUMS.txt
+            provenance.jsonl
+            release-source.json
+          if-no-files-found: error
+
+  publish:
+    name: Vérifier les attestations et publier v2.3.0
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DockPilot-distribution
+          path: release
+      - name: Publier après contrôle des cinq fichiers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WINDOWS_TEST: ${{ needs.sign.outputs.test_key }}
+        working-directory: release
+        run: bash "$GITHUB_WORKSPACE/.github/v2.3.0/publish.sh"
