@@ -8,6 +8,12 @@ const TABS: [&str; 5] = [
     "Fichiers",
     "Configuration",
 ];
+const SHORT_TABS: [&str; 5] = ["Aperçu", "Logs", "Terminal", "Fichiers", "Config"];
+
+fn compact(ui: &Ui) -> bool {
+    ui.ctx().content_rect().width() < 900.
+}
+
 #[derive(Default)]
 pub(super) struct Drawer {
     pub id: String,
@@ -23,6 +29,8 @@ pub(super) struct Drawer {
     entries: V,
     file: String,
     preview: String,
+    #[cfg(target_os = "android")]
+    destination: Option<PathBuf>,
     original: V,
     fields: [String; 7],
     reveal: bool,
@@ -92,23 +100,32 @@ impl Drawer {
     }
 }
 fn console(ui: &mut Ui, content: &str, follow: bool) {
-    let h = ui.available_height().max(150.);
+    let mobile = compact(ui);
+    let h = if mobile {
+        (ui.available_height() - 18.).max(32.)
+    } else {
+        ui.available_height().max(150.) - 36.
+    };
     Frame::new()
         .fill(rgb(0x10182c))
         .corner_radius(11)
-        .inner_margin(13)
+        .inner_margin(if mobile { 8 } else { 13 })
         .show(ui, |ui| {
-            ui.set_min_height(h - 36.);
+            ui.set_min_height(h);
             ui.set_width(ui.available_width());
-            ScrollArea::both()
+            ScrollArea::new([!mobile, true])
                 .stick_to_bottom(follow)
-                .max_height(h - 36.)
+                .min_scrolled_height(30.)
+                .max_height(h)
                 .show(ui, |ui| {
-                    ui.add(
+                    let output =
                         Label::new(RichText::new(content).monospace().color(rgb(0xdbebff)))
-                            .selectable(true)
-                            .extend(),
-                    );
+                            .selectable(!mobile);
+                    ui.add(if mobile {
+                        output.wrap()
+                    } else {
+                        output.extend()
+                    });
                 });
         });
 }
@@ -241,15 +258,36 @@ impl Pilot {
             remove,
         );
     }
-    fn file_download(&mut self, d: &Drawer, path: &str) {
+    #[cfg(not(target_os = "android"))]
+    fn save_location(&mut self, name: &str) -> Option<PathBuf> {
+        rfd::FileDialog::new().set_file_name(name).save_file()
+    }
+
+    #[cfg(target_os = "android")]
+    fn save_location(&mut self, name: &str) -> Option<PathBuf> {
+        if let Some(path) = crate::android::download_path(name)
+            && matches!(path.try_exists(), Ok(false))
+        {
+            return Some(path);
+        }
+        self.notify("Aucune destination disponible pour ce fichier.", true);
+        None
+    }
+
+    fn file_download(&mut self, d: &mut Drawer, path: &str) {
         if self.demo() {
             self.notify("Transfert disponible après connexion SSH.", true);
             return;
         }
-        if let Some(dst) = rfd::FileDialog::new()
-            .set_file_name(safe_name(path))
-            .save_file()
-        {
+        if self.state.pending.contains_key("download") {
+            self.notify("Un téléchargement est déjà en cours.", false);
+            return;
+        }
+        if let Some(dst) = self.save_location(&safe_name(path)) {
+            #[cfg(target_os = "android")]
+            {
+                d.destination = Some(dst.clone());
+            }
             self.call(
                 "download",
                 json!({"id":d.id,"path":path,"destination":dst.display().to_string()}),
@@ -258,14 +296,18 @@ impl Pilot {
     }
     fn files_ui(&mut self, ui: &mut Ui, t: Theme, d: &mut Drawer, c: &V) {
         let mut visit = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Montages");
-            for p in arr(&c["mounts"]) {
-                if btn(ui, s(p)) {
-                    visit = Some(s(p).to_string())
+        let mobile = compact(ui);
+        let mounts = arr(&c["mounts"]);
+        if !mobile {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Montages");
+                for p in mounts {
+                    if btn(ui, s(p)) {
+                        visit = Some(s(p).to_string())
+                    }
                 }
-            }
-        });
+            });
+        }
         ui.horizontal(|ui| {
             if btn(ui, "Retour") {
                 if !d.file.is_empty() {
@@ -279,7 +321,23 @@ impl Pilot {
                     })
                 }
             }
-            ui.monospace(if d.file.is_empty() { &d.path } else { &d.file });
+            if mobile {
+                if !mounts.is_empty() {
+                    ComboBox::from_id_salt("mounts")
+                        .selected_text("Montages")
+                        .width(ui.available_width().min(160.))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for p in mounts {
+                                if ui.selectable_label(s(p) == d.path, s(p)).clicked() {
+                                    visit = Some(s(p).to_string())
+                                }
+                            }
+                        });
+                }
+            } else {
+                ui.monospace(if d.file.is_empty() { &d.path } else { &d.file });
+            }
         });
         if let Some(p) = visit {
             d.path = p;
@@ -290,9 +348,29 @@ impl Pilot {
         if self.state.pending.contains_key("download") {
             ui.label("Téléchargement en cours…");
         }
+        #[cfg(target_os = "android")]
+        if let Some(dst) = &d.destination
+            && !self.state.errors.contains_key("download")
+        {
+            ScrollArea::horizontal()
+                .id_salt("download-path")
+                .show(ui, |ui| {
+                    ui.small(format!("Destination  {}", dst.display()));
+                });
+        }
+        if mobile {
+            let current = if d.file.is_empty() { &d.path } else { &d.file };
+            ScrollArea::horizontal()
+                .id_salt(("file-path", current))
+                .stick_to_right(true)
+                .show(ui, |ui| {
+                    ui.monospace(current);
+                });
+        }
         if !d.file.is_empty() {
             if btn(ui, "Télécharger le fichier") {
-                self.file_download(d, &d.file)
+                let path = d.file.clone();
+                self.file_download(d, &path)
             }
             self.feedback(ui, "preview");
             console(ui, &d.preview, false);
@@ -301,37 +379,86 @@ impl Pilot {
         ui.colored_label(t.muted, "Lecture seule");
         self.feedback(ui, "files");
         let mut visit = None;
+        let mut download = None;
         ScrollArea::vertical()
             .id_salt(("directory", &d.path))
+            .min_scrolled_height(40.)
             .show(ui, |ui| {
                 for entry in arr(&d.entries) {
                     let path = format!("{}/{}", d.path.trim_end_matches('/'), s(&entry["name"]));
                     let folder = entry["dir"] == true;
-                    let r = ui.allocate_space(vec2(ui.available_width(), 34.)).1;
+                    let r = ui
+                        .allocate_space(vec2(ui.available_width(), if mobile { 46. } else { 34. }))
+                        .1;
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
-                    let response = hit(ui, box_at(r, 0., 0., r.width() - 42., r.height()), &path);
+                    let response = hit(
+                        ui,
+                        box_at(
+                            r,
+                            0.,
+                            0.,
+                            if folder { r.width() } else { r.width() - 46. },
+                            r.height(),
+                        ),
+                        &path,
+                    );
                     if response.hovered() {
                         ui.painter().rect_filled(r, 8, t.hover);
                     }
                     icon(
                         ui,
                         if folder { "Folder" } else { "FileText" },
-                        at(r, 15., 17.),
+                        r.left_center() + vec2(15., 0.),
                         18.,
                         t.primary,
                     );
                     ellipsis(
                         ui,
-                        at(r, 34., 17.),
-                        r.width() - 172.,
+                        at(
+                            r,
+                            34.,
+                            if mobile && !folder {
+                                14.
+                            } else {
+                                r.height() * 0.5
+                            },
+                        ),
+                        r.width()
+                            - if !mobile {
+                                172.
+                            } else if folder {
+                                40.
+                            } else {
+                                82.
+                            },
                         s(&entry["name"]),
                         13.,
                         t.body,
                         false,
                     );
-                    if !folder {
+                    if mobile && !folder {
+                        label(
+                            ui,
+                            at(r, 34., 33.),
+                            bytes(&entry["size"]),
+                            12.,
+                            t.muted,
+                            false,
+                        );
+                        let button = Rect::from_center_size(
+                            r.right_center() - vec2(23., 0.),
+                            Vec2::splat(44.),
+                        );
+                        if hit(ui, button, ("download", &path))
+                            .on_hover_text("Télécharger")
+                            .clicked()
+                        {
+                            download = Some(path.clone());
+                        }
+                        icon(ui, "Download", button.center(), 20., t.primary);
+                    } else if !folder {
                         right(
                             ui,
                             r.right_center() - vec2(48., 0.),
@@ -352,7 +479,7 @@ impl Pilot {
                             })
                             .inner
                         {
-                            self.file_download(d, &path)
+                            download = Some(path.clone());
                         }
                     }
                     if response.clicked() {
@@ -360,6 +487,9 @@ impl Pilot {
                     }
                 }
             });
+        if let Some(path) = download {
+            self.file_download(d, &path);
+        }
         if let Some((path, folder)) = visit {
             if folder {
                 d.path = path;
@@ -393,14 +523,24 @@ impl Pilot {
             if https { "https" } else { "http" },
             std::net::SocketAddr::new(ip, port)
         );
-        if open::that(url).is_err() {
+        #[cfg(target_os = "android")]
+        let opened = crate::android::open_url(&url);
+        #[cfg(not(target_os = "android"))]
+        let opened = open::that(url).is_ok();
+        if !opened {
             self.notify("Impossible d’ouvrir le navigateur.", true);
         }
     }
     fn summary_ui(&mut self, ui: &mut Ui, t: Theme, d: &mut Drawer, c: &V) {
         let m = &self.state.live["containers"][short(&d.id)];
         let w = ui.available_width();
-        let a = ui.allocate_space(vec2(w, 260.)).1;
+        let mobile = compact(ui);
+        let (height, gap, stride) = if mobile {
+            (64., 8., 72.)
+        } else {
+            (79., 14., 90.)
+        };
+        let a = ui.allocate_space(vec2(w, stride * 2. + height + 1.)).1;
         for (i, (k, value)) in [
             ("Processeur", cpu(&m["cpu"])),
             ("Mémoire", bytes(&m["ram"])),
@@ -414,15 +554,28 @@ impl Pilot {
         {
             let r = box_at(
                 a,
-                (i % 2) as f32 * (w + 14.) / 2.,
-                (i / 2) as f32 * 90.,
-                (w - 14.) / 2.,
-                79.,
+                (i % 2) as f32 * (w + gap) / 2.,
+                (i / 2) as f32 * stride,
+                (w - gap) / 2.,
+                height,
             );
             ui.painter()
                 .rect(r, 12, t.hover, (1., t.line), StrokeKind::Inside);
-            label(ui, at(r, 15., 22.), k, 13., t.muted, false);
-            label(ui, at(r, 15., 53.), value, 18., t.text, true);
+            if mobile {
+                label(ui, at(r, 10., 17.), k, 12., t.muted, false);
+                ellipsis(
+                    ui,
+                    at(r, 10., 42.),
+                    r.width() - 18.,
+                    &value,
+                    16.,
+                    t.text,
+                    true,
+                );
+            } else {
+                label(ui, at(r, 15., 22.), k, 13., t.muted, false);
+                label(ui, at(r, 15., 53.), value, 18., t.text, true);
+            }
         }
         ui.separator();
         for (k, v) in [
@@ -438,6 +591,11 @@ impl Pilot {
             ),
             ("Service", c["service"].as_str().unwrap_or(s(&c["name"]))),
         ] {
+            if mobile {
+                ui.small(k);
+                ui.add(Label::new(RichText::new(v).font(font(14., true)).color(t.text)).wrap());
+                continue;
+            }
             let r = ui.allocate_space(vec2(w, 21.)).1;
             label(ui, r.left_center(), k, 13., t.muted, false);
             ui.painter()
@@ -472,7 +630,14 @@ impl Pilot {
                         .as_u64()
                         .and_then(|n| u16::try_from(n).ok())
                         .filter(|port| *port > 0)
-                    && btn(ui, "Ouvrir dans le navigateur")
+                    && btn(
+                        ui,
+                        if mobile {
+                            "Ouvrir"
+                        } else {
+                            "Ouvrir dans le navigateur"
+                        },
+                    )
                 {
                     self.open_port(port, d.https);
                 }
@@ -481,12 +646,19 @@ impl Pilot {
     }
     fn logs_ui(&mut self, ui: &mut Ui, d: &mut Drawer) {
         let mut save = false;
+        let mobile = compact(ui);
         ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut d.search)
+            let query = TextEdit::singleline(&mut d.search);
+            ui.add(if mobile {
+                query
+                    .hint_text("Rechercher")
+                    .margin(8)
+                    .desired_width((ui.available_width() - 176.).max(60.))
+            } else {
+                query
                     .hint_text("Rechercher dans les journaux")
-                    .desired_width(300.),
-            );
+                    .desired_width(300.)
+            });
             if btn(ui, if d.follow { "Pause" } else { "Suivre" }) {
                 d.follow = !d.follow
             }
@@ -495,7 +667,11 @@ impl Pilot {
         if let Some(e) = self.state.errors.get("logs") {
             ui.colored_label(RED, e);
         }
-        ui.small("500 dernières lignes · actualisation toutes les 2 secondes");
+        ui.small(if mobile {
+            "500 dernières lignes · toutes les 2 s"
+        } else {
+            "500 dernières lignes · actualisation toutes les 2 secondes"
+        });
         let filter = d.search.to_lowercase();
         let text = if filter.is_empty() {
             d.logs.clone()
@@ -507,14 +683,21 @@ impl Pilot {
                 .join("\n")
         };
         console(ui, &text, d.follow);
-        if save
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("journaux.log")
-                .save_file()
-        {
-            if std::fs::write(path, text).is_err() {
+        if save && let Some(path) = self.save_location("journaux.log") {
+            #[cfg(target_os = "android")]
+            let result = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+            #[cfg(not(target_os = "android"))]
+            let result = std::fs::write(&path, text);
+            if result.is_err() {
                 self.notify("Écriture impossible.", true)
             } else {
+                #[cfg(target_os = "android")]
+                self.notify(format!("Journal enregistré dans {}", path.display()), false);
+                #[cfg(not(target_os = "android"))]
                 self.notify("Journal enregistré.", false)
             }
         }
@@ -526,10 +709,17 @@ impl Pilot {
             return;
         }
         for (i, (k, title)) in FIELDS.iter().enumerate() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(*title);
                 if *k == "environment" {
-                    ui.toggle_value(&mut d.reveal, "Afficher les valeurs");
+                    ui.toggle_value(
+                        &mut d.reveal,
+                        if compact(ui) {
+                            "Afficher"
+                        } else {
+                            "Afficher les valeurs"
+                        },
+                    );
                 }
             });
             if *k == "environment" && !d.reveal {
@@ -537,20 +727,23 @@ impl Pilot {
                 continue;
             }
             let field = &mut d.fields[i];
-            if matches!(*k, "volumes" | "ports" | "environment") {
+            let response = if matches!(*k, "volumes" | "ports" | "environment") {
                 ui.add(
                     TextEdit::multiline(field)
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .font(TextStyle::Monospace)
                         .margin(8),
-                );
+                )
             } else {
                 ui.add(
                     TextEdit::singleline(field)
                         .desired_width(f32::INFINITY)
                         .margin(8),
-                );
+                )
+            };
+            if compact(ui) && response.gained_focus() {
+                response.scroll_to_me(Some(Align::Center));
             }
         }
         ui.label("Une entrée par ligne. Zéro désactive la limite de CPU ou de mémoire.");
@@ -566,6 +759,77 @@ impl Pilot {
             }
         }
     }
+    fn service_actions(&mut self, ui: &mut Ui, d: &mut Drawer, c: &V) {
+        let mobile = compact(ui);
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x * 2.) / 3.;
+                let (title, op) = if running(c) {
+                    ("Arrêter", "stop")
+                } else {
+                    ("Démarrer", "start")
+                };
+                for (title, action) in [
+                    (title, op),
+                    ("Redémarrer", "restart"),
+                    ("Supprimer", "remove"),
+                ] {
+                    let remove = action == "remove";
+                    let clicked = if mobile {
+                        let text = RichText::new(title).font(font(12., true));
+                        let button = if remove {
+                            Button::new(text.color(WHITE))
+                                .fill(RED)
+                                .stroke(Stroke::NONE)
+                        } else {
+                            Button::new(text)
+                        };
+                        ui.add_sized(vec2(width, 42.), button.truncate()).clicked()
+                    } else if remove {
+                        colored(ui, title, RED)
+                    } else {
+                        btn(ui, title)
+                    };
+                    if clicked {
+                        d.removing = remove;
+                        self.act(c, action);
+                    }
+                }
+            });
+        });
+    }
+
+    fn terminal_ui(&mut self, ui: &mut Ui, d: &mut Drawer, c: &V) {
+        if compact(ui) {
+            ui.small("/bin/sh · Les commandes modifient le conteneur.");
+        } else {
+            ui.label("Session /bin/sh · Les commandes peuvent modifier les données du conteneur.");
+        }
+        if self.demo() {
+            ui.label("Terminal interactif disponible après connexion SSH.");
+        } else if self.state.pending.contains_key("terminalOpen") {
+            ui.spinner();
+        } else if d.ended || self.state.errors.contains_key("terminalOpen") {
+            self.feedback(ui, "terminalOpen");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Terminal fermé · Lecture seule");
+                let title = if compact(ui) {
+                    "Rouvrir"
+                } else {
+                    "Rouvrir le terminal"
+                };
+                if running(c) && btn(ui, title) {
+                    self.switch_tab(d, c, 2);
+                }
+            });
+            console(ui, d.term.transcript(), true);
+        } else {
+            for (op, args) in d.term.ui(ui) {
+                self.call(op, args);
+            }
+        }
+    }
+
     pub(super) fn service_ui(&mut self, ctx: &Context, t: Theme) {
         let mut d = self.state.drawer.take().unwrap();
         let c = arr(&self.state.inv["containers"])
@@ -576,63 +840,148 @@ impl Pilot {
         let mut close = false;
         let mut compose = false;
         let id = Id::new("service");
-        let modal=Modal::new(id).area(Modal::default_area(id).anchor(Align2::RIGHT_TOP,Vec2::ZERO))
-      .frame(t.panel()).show(ctx,|ui|{
-        ui.set_width(620.);ui.set_height(ctx.content_rect().height()-45.);
-        let head=ui.allocate_space(vec2(ui.available_width(),42.)).1;
-        service_icon(ui,s(&c["name"]),at(head,20.,21.));ellipsis(ui,at(head,50.,21.),510.,s(&c["name"]),19.,t.text,true);
-        close=tool(ui,t,head.right_center()-vec2(15.,0.),"X","Fermer");
-        if c.is_null(){ui.label("Ce conteneur n’est plus disponible.");return}
-        let (st,clr)=status(&c,t);
-        ui.horizontal(|ui|{
-            let p=ui.allocate_space(vec2(210.,30.)).1;
-            pill(ui,p.min,st,clr);
-            ui.add_enabled_ui(!self.busy(),|ui|ui.horizontal(|ui|{
-                if btn(ui,if running(&c){"Arrêter"}else{"Démarrer"}){d.removing=false;self.act(&c,if running(&c){"stop"}else{"start"})}
-                if btn(ui,"Redémarrer"){d.removing=false;self.act(&c,"restart")}
-                if colored(ui,"Supprimer",RED){d.removing=true;self.act(&c,"remove")}
-            }));
-        });
-        if !running(&c) {
-            if d.tab == 3 { self.switch_tab(&mut d,&c,0); }
-            if d.tab == 2 && !d.ended && !self.demo() {
-                d.ended=true;
-                self.call("terminalClose",json!({}));
-            }
-        }
-        ui.horizontal(|ui|{for (i,title) in TABS.into_iter().enumerate(){
-            let response=ui.add_enabled(tab_enabled(i,&c),Button::selectable(d.tab==i,title))
-                .on_disabled_hover_text("Démarrez le conteneur pour accéder à cet outil.");
-            if response.clicked()&&i!=d.tab{self.switch_tab(&mut d,&c,i)}
-        }});
-        ui.separator();
-        if self.state.pending.contains_key("action"){ui.spinner();}
-        match d.tab{
-            1=>self.logs_ui(ui,&mut d),
-            2=>{
-                ui.label("Session /bin/sh · Les commandes peuvent modifier les données du conteneur.");
-                if self.demo(){ui.label("Terminal interactif disponible après connexion SSH.");}
-                else if self.state.pending.contains_key("terminalOpen"){ui.spinner();}
-                else if d.ended||self.state.errors.contains_key("terminalOpen"){
-                    self.feedback(ui,"terminalOpen");
+        let size = ctx.content_rect().size();
+        let mobile = size.x < 900.;
+        let frame = if mobile {
+            Frame::new()
+                .fill(t.panel_bg)
+                .inner_margin(Margin::symmetric(12, 8))
+        } else {
+            t.panel()
+        };
+        let modal = Modal::new(id)
+            .area(Modal::default_area(id).anchor(Align2::RIGHT_TOP, Vec2::ZERO))
+            .frame(frame)
+            .show(ctx, |ui| {
+                if mobile {
+                    ui.set_width((size.x - 24.).max(1.));
+                    ui.set_height((size.y - 16.).max(1.));
+                    ui.spacing_mut().item_spacing = vec2(5., 6.);
+                    ui.spacing_mut().button_padding = vec2(5., 5.);
+                    ui.spacing_mut().interact_size.y = 40.;
+                } else {
+                    ui.set_width(620.);
+                    ui.set_height(size.y - 45.);
+                }
+                let head = ui.allocate_space(vec2(ui.available_width(), 42.)).1;
+                service_icon(ui, s(&c["name"]), at(head, 20., 21.));
+                let (st, clr) = status(&c, t);
+                if mobile {
+                    ellipsis(
+                        ui,
+                        at(head, 48., 11.),
+                        head.width() - 96.,
+                        s(&c["name"]),
+                        17.,
+                        t.text,
+                        true,
+                    );
+                    if !c.is_null() {
+                        ui.painter().circle_filled(at(head, 52., 32.), 3.5, clr);
+                        label(ui, at(head, 62., 32.), st, 12., clr, true);
+                    }
+                    let button = Rect::from_center_size(
+                        head.right_center() - vec2(21., 0.),
+                        Vec2::splat(42.),
+                    );
+                    close = hit(ui, button, "close-service")
+                        .on_hover_text("Fermer")
+                        .clicked();
+                    icon(ui, "X", button.center(), 22., t.body);
+                } else {
+                    ellipsis(
+                        ui,
+                        at(head, 50., 21.),
+                        510.,
+                        s(&c["name"]),
+                        19.,
+                        t.text,
+                        true,
+                    );
+                    close = tool(ui, t, head.right_center() - vec2(15., 0.), "X", "Fermer");
+                }
+                if c.is_null() {
+                    ui.label("Ce conteneur n’est plus disponible.");
+                    return;
+                }
+                if !mobile {
                     ui.horizontal(|ui| {
-                        ui.label("Terminal fermé · Lecture seule");
-                        if running(&c) && btn(ui,"Rouvrir le terminal"){self.switch_tab(&mut d,&c,2)}
+                        let p = ui.allocate_space(vec2(210., 30.)).1;
+                        pill(ui, p.min, st, clr);
+                        self.service_actions(ui, &mut d, &c);
                     });
-                    console(ui,d.term.transcript(),true);
-                }else{for (op,args) in d.term.ui(ui){self.call(op,args);}}
-            }
-            3=>self.files_ui(ui,t,&mut d,&c),
-            4 if !s(&c["project"]).is_empty()=>{
-                ui.label(format!("Ce service est défini dans le projet Compose « {} ».",s(&c["project"])));
-                compose=primary(ui,"Modifier le projet Compose");
-            }
-            _=>{ScrollArea::vertical().id_salt(("service-tab",d.tab)).show(ui,|ui|{
-                ui.set_width(ui.available_width());
-                if d.tab==4{self.edit_config(ui,&mut d)}else{self.summary_ui(ui,t,&mut d,&c)}
-            });}
-        }
-      });
+                }
+                if !running(&c) {
+                    if d.tab == 3 {
+                        self.switch_tab(&mut d, &c, 0);
+                    }
+                    if d.tab == 2 && !d.ended && !self.demo() {
+                        d.ended = true;
+                        self.call("terminalClose", json!({}));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let tabs = if mobile { SHORT_TABS } else { TABS };
+                    if mobile {
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        ui.spacing_mut().button_padding.x = 2.;
+                    }
+                    let width = (ui.available_width() - 8.) / tabs.len() as f32;
+                    for (i, title) in tabs.into_iter().enumerate() {
+                        let button = if mobile {
+                            let text = RichText::new(title)
+                                .font(font(if width < 65. { 11.5 } else { 13. }, true));
+                            let tab =
+                                Button::selectable(d.tab == i, text).min_size(vec2(width, 40.));
+                            if d.tab == i {
+                                tab.fill(t.soft).stroke((1., t.primary))
+                            } else {
+                                tab
+                            }
+                        } else {
+                            Button::selectable(d.tab == i, title)
+                        };
+                        let response = ui
+                            .add_enabled(tab_enabled(i, &c), button)
+                            .on_disabled_hover_text(
+                                "Démarrez le conteneur pour accéder à cet outil.",
+                            );
+                        if response.clicked() && i != d.tab {
+                            self.switch_tab(&mut d, &c, i);
+                        }
+                    }
+                });
+                ui.separator();
+                if self.state.pending.contains_key("action") {
+                    ui.spinner();
+                }
+                match d.tab {
+                    1 => self.logs_ui(ui, &mut d),
+                    2 => self.terminal_ui(ui, &mut d, &c),
+                    3 => self.files_ui(ui, t, &mut d, &c),
+                    _ => {
+                        ScrollArea::vertical()
+                            .id_salt(("service-tab", d.tab))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if d.tab == 4 && !s(&c["project"]).is_empty() {
+                                    ui.label(format!(
+                                        "Ce service est défini dans le projet Compose « {} ».",
+                                        s(&c["project"])
+                                    ));
+                                    compose = primary(ui, "Modifier le projet Compose");
+                                } else if d.tab == 4 {
+                                    self.edit_config(ui, &mut d);
+                                } else {
+                                    if mobile {
+                                        self.service_actions(ui, &mut d, &c);
+                                    }
+                                    self.summary_ui(ui, t, &mut d, &c);
+                                }
+                            });
+                    }
+                }
+            });
         let dismiss = close
             || if d.tab == 2 {
                 modal.backdrop_response.clicked()
@@ -661,6 +1010,54 @@ impl Pilot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_tabs_fit_above_mobile_keyboard() {
+        let ctx = Context::default();
+        let mut app = Pilot::new(&ctx);
+        let id = "ad0f400e4321";
+        app.state.inv = json!({"containers":[{
+            "id":id, "name":"un_nom_de_service_particulierement_long",
+            "state":"running", "mounts":["/config","/data"],
+            "ports":[{"host":65535,"container":65535,"protocol":"tcp"}]
+        }]});
+        for (tab, preview) in [
+            (0, false),
+            (1, false),
+            (2, false),
+            (3, false),
+            (3, true),
+            (4, false),
+        ] {
+            let mut d = Drawer {
+                id: id.into(),
+                tab,
+                original: json!({}),
+                logs: "ligne ".repeat(512),
+                entries: json!([{"name":"fichier.txt","size":1440,"dir":false}]),
+                path: "/dossier".repeat(12),
+                ..Default::default()
+            };
+            if preview {
+                d.file = format!("{}/long.txt", d.path);
+                d.preview = "données ".repeat(512);
+            }
+            app.state.drawer = Some(d);
+            let size = vec2(320., 410.);
+            for _ in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.service_ui(ctx, Theme::new(false)));
+            }
+            let rect = ctx.memory(|m| m.area_rect(Id::new("service"))).unwrap();
+            assert!(
+                rect.width() <= size.x + 1. && rect.height() <= size.y + 1.,
+                "tab {tab} overflowed at {rect:?}"
+            );
+        }
+    }
 
     #[test]
     fn windows_download_names() {

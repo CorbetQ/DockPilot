@@ -1015,13 +1015,15 @@ dependencies = [
 
 [[package]]
 name = "dockpilot"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
+ "android-activity",
  "anyhow",
  "chrono",
  "eframe",
  "egui_extras",
  "image",
+ "jni",
  "open",
  "regex",
  "rfd",
@@ -1039,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot-agent"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "fs2",

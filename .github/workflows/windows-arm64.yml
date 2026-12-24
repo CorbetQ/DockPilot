@@ -1,8 +1,9 @@
-name: DockPilot Windows ARM64
+name: DockPilot Windows et Android ARM64
 on:
   push:
     branches: [main]
-    paths: ['Cargo.*', 'app/**', 'agent/**', 'README.md', 'assets/**', '.github/workflows/windows-arm64.yml']
+    tags: ['**']
+    paths: ['Cargo.*', 'app/**', 'agent/**', 'android/**', 'README.md', 'assets/**', '.github/workflows/windows-arm64.yml']
   workflow_dispatch:
 
 permissions:
@@ -10,10 +11,11 @@ permissions:
 
 concurrency:
   group: dockpilot-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   agent:
+    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     strategy:
       matrix:
         include:
@@ -43,6 +45,7 @@ jobs:
           retention-days: 2
 
   desktop:
+    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,9 +100,118 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  android:
+    name: Android ${{ matrix.abi }}
+    needs: agent
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: x86_64
+            target: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: agent-*
+          merge-multiple: true
+          path: target/agents
+      - name: Compiler l’APK NativeActivity
+        env:
+          ABI: ${{ matrix.abi }}
+          TARGET: ${{ matrix.target }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then export VERSION_NAME="${GITHUB_REF_NAME#v}"; fi
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" >/dev/null
+          rustup target add "$TARGET"
+          bash android/build.sh "$ABI"
+      - name: Lancer la version de contrôle sur Android 14
+        if: matrix.abi == 'x86_64'
+        timeout-minutes: 12
+        run: bash android/emulator.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && matrix.abi == 'x86_64'
+        with:
+          name: android-test
+          path: target/android/x86_64/*.png
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.abi == 'arm64-v8a'
+        with:
+          name: unsigned-android
+          path: target/android/arm64-v8a/unsigned.apk
+          if-no-files-found: error
+          retention-days: 2
+
+  apk:
+    name: Signer et vérifier Android ARM64
+    runs-on: ubuntu-24.04
+    needs: android
+    outputs:
+      test_key: ${{ steps.sign.outputs.test_key }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-android
+      - name: Préparer les outils de signature
+        run: sdkmanager "build-tools;35.0.0" >/dev/null
+      - id: sign
+        name: Signature APK
+        env:
+          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          store="$RUNNER_TEMP/android.p12"
+          trap 'rm -f "$store"' EXIT
+          if [[ -z "$STORE$STORE_PASS$KEY_ALIAS$KEY_PASS" ]]; then
+            echo "test_key=true" >> "$GITHUB_OUTPUT"
+            echo "Clé de test Android temporaire. Une mise à jour nécessitera une réinstallation." >> "$GITHUB_STEP_SUMMARY"
+            export STORE_PASS="$(openssl rand -hex 28)"
+            echo "::add-mask::$STORE_PASS"
+            KEY_ALIAS=dockpilot-test
+            keytool -genkeypair -keystore "$store" -storepass:env STORE_PASS -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=DockPilot Android Test"
+          else
+            : "${STORE:?Keystore absent}" "${STORE_PASS:?Mot de passe absent}" "${KEY_ALIAS:?Alias absent}"
+            echo "test_key=false" >> "$GITHUB_OUTPUT"
+            printf '%s' "$STORE" | base64 --decode > "$store"
+          fi
+          export KEY_PASS="${KEY_PASS:-$STORE_PASS}"
+          apk=DockPilot-Android-ARM64.apk
+          "$tools/apksigner" sign --ks "$store" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" unsigned.apk
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libdockpilot.so'
+          for arch in aarch64 x86_64; do
+            unzip -Z1 "$apk" | grep -Fx "assets/agents/dockpilot-agent-$arch"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-android
+          path: DockPilot-Android-ARM64.apk
+          if-no-files-found: error
+          retention-days: 2
+
   sign:
-    if: github.ref == 'refs/heads/main'
-    needs: [agent, desktop]
+    name: Signer Windows et attester les trois binaires
+    needs: [agent, desktop, apk]
+    outputs:
+      test_key: ${{ steps.authenticode.outputs.test_key }}
     runs-on: windows-latest
     permissions:
       contents: read
@@ -115,7 +227,11 @@ jobs:
           pattern: agent-*
           merge-multiple: true
           path: DockPilot/agents
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-android
       - name: Signature Authenticode et vérifications
+        id: authenticode
         shell: pwsh
         env:
           PFX: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
@@ -124,6 +240,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $exe = (Resolve-Path 'DockPilot/DockPilot.exe').Path
           $real = -not [string]::IsNullOrWhiteSpace($env:PFX)
+          "test_key=$((-not $real).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           if ($real) {
             $bytes = [Convert]::FromBase64String($env:PFX)
             $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:PFX_PASSWORD, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
@@ -151,14 +268,18 @@ jobs:
           Compress-Archive DockPilot -DestinationPath $zip
           $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
-          "SHA-256 $digest" >> $env:GITHUB_STEP_SUMMARY
+          $apk = 'DockPilot-Android-ARM64.apk'
+          $apkDigest = (Get-FileHash $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$apkDigest  $apk" | Add-Content SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with:
           subject-path: |
             DockPilot/DockPilot.exe
             DockPilot-Windows-ARM64.zip
-      - name: Vérifier les attestations du ZIP et de l’exécutable
+            DockPilot-Android-ARM64.apk
+      - name: Vérifier la provenance du ZIP, de l’exécutable et de l’APK
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -166,15 +287,95 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item -LiteralPath $env:BUNDLE -Destination 'provenance.jsonl'
-          foreach ($item in @('DockPilot-Windows-ARM64.zip','DockPilot/DockPilot.exe')) {
+          foreach ($item in @('DockPilot-Windows-ARM64.zip','DockPilot/DockPilot.exe','DockPilot-Android-ARM64.apk')) {
             gh attestation verify $item --bundle provenance.jsonl --repo $env:GITHUB_REPOSITORY --source-digest $env:GITHUB_SHA --source-ref $env:GITHUB_REF --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/windows-arm64.yml"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: DockPilot-Windows-ARM64
+          name: DockPilot-distribution
           path: |
             DockPilot-Windows-ARM64.zip
+            DockPilot-Android-ARM64.apk
             SHA256SUMS.txt
             provenance.jsonl
           if-no-files-found: error
+
+  publish:
+    name: Publier la Release du tag
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    needs: [sign, apk]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: DockPilot-distribution
+      - name: Vérifier les fichiers et publier le brouillon complet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ANDROID_TEST: ${{ needs.apk.outputs.test_key }}
+          WINDOWS_TEST: ${{ needs.sign.outputs.test_key }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          files=(DockPilot-Windows-ARM64.zip DockPilot-Android-ARM64.apk SHA256SUMS.txt provenance.jsonl)
+          sha256sum --check --strict SHA256SUMS.txt
+          unzip -p DockPilot-Windows-ARM64.zip DockPilot/DockPilot.exe > DockPilot.exe
+          for item in DockPilot-Windows-ARM64.zip DockPilot.exe DockPilot-Android-ARM64.apk; do
+            gh attestation verify "$item" --bundle provenance.jsonl --repo "$GH_REPO" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+              --signer-workflow "$GH_REPO/.github/workflows/windows-arm64.yml"
+          done
+          encoded=$(jq -rn --arg name "$tag" '$name | @uri')
+          check_ref() {
+            test "$(gh api "repos/$GH_REPO/commits/tags/$encoded" --jq .sha)" = "$GITHUB_SHA"
+          }
+          check_ref
+          marker="<!-- DockPilot $GITHUB_SHA -->"
+          {
+            echo "$marker"
+            echo '### Installer DockPilot'
+            echo
+            echo '- **Windows 11 ARM64** — Extrayez tout le ZIP et gardez le dossier `agents` à côté de `DockPilot.exe`.'
+            echo '- **Android ARM64** — Installez le fichier APK sur un appareil Android 8 ou plus récent avec OpenGL ES 3.'
+            echo
+            if [[ "$WINDOWS_TEST" == true ]]; then
+              echo '> Windows utilise une signature de test auto-signée. Un avertissement d’éditeur inconnu est possible. N’ajoutez pas le certificat aux autorités de confiance.'
+              echo
+            fi
+            if [[ "$ANDROID_TEST" == true ]]; then
+              echo '> Cet APK utilise une clé de test temporaire. Si la clé de votre version précédente diffère, sauvegardez vos exports puis désinstallez cette version avant de continuer. Les données locales seront effacées.'
+              echo
+            fi
+            echo "### Sommes SHA-256"
+            echo
+            echo '```'
+            tr -d '\r' < SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "Le fichier \`provenance.jsonl\` atteste le ZIP, son exécutable et l’APK. [Guide](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md) · [Compilation GitHub Actions]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+          } > notes.md
+          # Never replace an already published release or a manually created draft.
+          if gh release view "$tag" --json isDraft,body > existing.json 2>/dev/null; then
+            if jq -e '.isDraft == false' existing.json >/dev/null; then
+              echo 'Release déjà publiée, aucun fichier remplacé.'
+              exit 0
+            fi
+            jq -e --arg marker "$marker" '.body | contains($marker)' existing.json
+          else
+            flags=()
+            if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+- ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" --verify-tag --draft --title "DockPilot $tag" --notes-file notes.md "${flags[@]}"
+          fi
+          gh release upload "$tag" --clobber "${files[@]}"
+          gh release view "$tag" --json assets > assets.json
+          for item in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$item" | cut -d' ' -f1)"
+            jq -e --arg name "$item" --arg hash "$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $hash)' assets.json
+          done
+          check_ref
+          gh release edit "$tag" --notes-file notes.md --draft=false

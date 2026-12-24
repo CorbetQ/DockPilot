@@ -34,6 +34,7 @@ pub(super) struct Editor {
     reveal: bool,
     adding: bool,
     new_service: String,
+    phone_size: Vec2,
 }
 
 fn names(input: &V) -> Vec<String> {
@@ -119,6 +120,7 @@ impl Editor {
             adding: false,
             reveal: false,
             new_service: String::new(),
+            phone_size: Vec2::ZERO,
         };
         if editor.fresh {
             editor.contents.push(EXAMPLE.into());
@@ -440,10 +442,14 @@ impl Editor {
 
     fn source_ui(&mut self, ui: &mut Ui, t: Theme) {
         ui.colored_label(t.muted,"La source peut contenir des secrets. Vérifiez les chemins et les montages avant le déploiement.");
+        let phone = ui.ctx().content_rect().width() < 900.0;
         let theme = CodeTheme::from_style(ui.style());
         let mut layout = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
             let mut job = highlight(ui.ctx(), ui.style(), &theme, buf.as_str(), "yaml");
             job.wrap.max_width = width;
+            if phone {
+                job.wrap.break_anywhere = true;
+            }
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let source = &mut self.contents[self.index];
@@ -451,16 +457,343 @@ impl Editor {
         let mut editor = TextEdit::multiline(source)
             .code_editor()
             .margin(Margin::symmetric(10, 8))
-            .desired_rows(17)
+            .desired_rows(if phone { 10 } else { 17 })
             .desired_width(f32::INFINITY)
             .id_salt("yaml");
         if use_color {
             editor = editor.layouter(&mut layout);
         }
-        if ui.add(editor).changed() {
+        let changed = if phone {
+            phone_edit(ui, editor, self.phone_size)
+        } else {
+            ui.add(editor).changed()
+        };
+        if changed {
             self.refresh();
         }
     }
+
+    fn phone_form(&mut self, ui: &mut Ui, t: Theme) {
+        if self.parsed.is_some() {
+            if !self.services.is_empty() {
+                ui.label("Service");
+                let mut index = self
+                    .services
+                    .iter()
+                    .position(|v| v == &self.service)
+                    .unwrap_or_default();
+                if phone_picker(ui, "service", &self.services, &mut index) {
+                    self.service.clone_from(&self.services[index]);
+                    self.choose_service();
+                }
+            }
+            if btn(
+                ui,
+                if self.adding {
+                    "Annuler l’ajout"
+                } else {
+                    "+  Ajouter un service"
+                },
+            ) {
+                self.adding = !self.adding;
+                self.issue.clear();
+            }
+            if self.adding {
+                phone_edit(
+                    ui,
+                    TextEdit::singleline(&mut self.new_service)
+                        .id_salt("new-service")
+                        .hint_text("Nom du service"),
+                    self.phone_size,
+                );
+                if primary(ui, "Ajouter") {
+                    self.add_service();
+                }
+            }
+        }
+        let Some(fields) = self.fields.as_mut() else {
+            ui.colored_label(
+                t.muted,
+                "Utilisez le YAML pour préserver les commentaires et les options avancées.",
+            );
+            if btn(ui, "Ouvrir en YAML") {
+                self.yaml = true;
+            }
+            return;
+        };
+        let mut changed = None;
+        ui.push_id(&self.service, |ui| {
+            for (i, (label, hint)) in [
+                ("Image Docker", "Ex. nginx:alpine"),
+                ("Ports publiés", "Ex. 8080:80"),
+                ("Montages", "Ex. /source:/data:ro"),
+                ("Variables d’environnement", "NOM=valeur"),
+                ("CPU (cœurs)", "Ex. 1.5"),
+                ("Mémoire", "Ex. 512m"),
+                ("Redémarrage", "Ex. unless-stopped"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.label(label);
+                if i == 3 {
+                    if btn(
+                        ui,
+                        if self.reveal {
+                            "Masquer les valeurs"
+                        } else {
+                            "Afficher les valeurs"
+                        },
+                    ) {
+                        self.reveal = !self.reveal;
+                    }
+                    if !self.reveal {
+                        continue;
+                    }
+                }
+                let field = if (1..=3).contains(&i) {
+                    TextEdit::multiline(&mut fields[i]).desired_rows(2)
+                } else {
+                    TextEdit::singleline(&mut fields[i])
+                };
+                if phone_edit(
+                    ui,
+                    field
+                        .id_salt(KEYS[i])
+                        .hint_text(RichText::new(hint).color(t.muted)),
+                    self.phone_size,
+                ) {
+                    changed = Some(i);
+                }
+                if i == 1 {
+                    ui.colored_label(t.muted, "Un port, un montage ou une variable par ligne.");
+                }
+            }
+        });
+        if let Some(i) = changed {
+            self.update_field(i);
+        }
+    }
+
+    fn phone_ui(&mut self, ui: &mut Ui, t: Theme, state: &Session) -> (bool, Option<Op>) {
+        let size = ui.ctx().content_rect().size();
+        ui.set_width((size.x - 44.).clamp(160., 680.));
+        ui.set_max_height((size.y - 46.).max(80.));
+        ui.spacing_mut().interact_size.y = 44.;
+        ui.spacing_mut().button_padding = vec2(7., 8.);
+        ui.spacing_mut().item_spacing = vec2(6., 8.);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+        let mut action = None;
+        let mut cancel = false;
+        // Keep only the action bar fixed. Everything else, including long paths
+        // and the YAML editor, scrolls in the same viewport above the keyboard.
+        let body = ScrollArea::vertical()
+            .id_salt((self.token, "compose-body"))
+            .animated(self.phone_size == size)
+            .max_height((size.y - 102.).clamp(28., 840.))
+            .min_scrolled_height(20.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                heading(
+                    ui,
+                    if self.fresh {
+                        "Nouveau projet Compose"
+                    } else {
+                        &self.name
+                    },
+                );
+                if self.contents.is_empty() {
+                    if state.pending.contains_key("composeRead") {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Lecture des fichiers…");
+                        });
+                    } else {
+                        ui.colored_label(
+                            RED,
+                            state.errors.get("composeRead").unwrap_or(&self.issue),
+                        );
+                    }
+                    return;
+                }
+                if self.fresh {
+                    ui.label("Nom du projet");
+                    phone_edit(
+                        ui,
+                        TextEdit::singleline(&mut self.name)
+                            .id_salt("project-name")
+                            .char_limit(128)
+                            .hint_text(RichText::new("Ex. mon-projet").color(t.muted)),
+                        self.phone_size,
+                    );
+                    if !self.name.is_empty() && !project_name(&self.name) {
+                        ui.colored_label(RED, "Utilisez des minuscules, chiffres, tirets ou _.");
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "/opt/dockpilot/projects/{}/compose.yaml",
+                            if self.name.is_empty() {
+                                "…"
+                            } else {
+                                &self.name
+                            }
+                        ))
+                        .monospace()
+                        .small()
+                        .color(t.muted),
+                    );
+                } else {
+                    if self.files.len() > 1 {
+                        ui.label("Fichier Compose");
+                        if phone_picker(ui, "source-file", &self.files, &mut self.index) {
+                            self.refresh();
+                        }
+                    }
+                    ui.label(
+                        RichText::new(&self.files[self.index])
+                            .monospace()
+                            .small()
+                            .color(t.muted),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.yaml, false, "Formulaire");
+                    ui.selectable_value(&mut self.yaml, true, "YAML");
+                });
+                if self.dirty() {
+                    ui.colored_label(t.muted, "Modifications non déployées");
+                }
+                ui.separator();
+                ui.push_id((self.token, self.index), |ui| {
+                    if self.yaml {
+                        self.source_ui(ui, t);
+                    } else {
+                        self.phone_form(ui, t);
+                    }
+                });
+                if !self.fresh {
+                    ui.separator();
+                    ui.collapsing("Maintenance du projet", |ui| {
+                        if btn(ui, "Actualiser les images") {
+                            action = Some("update");
+                        }
+                        let dirty = self.dirty();
+                        if dirty {
+                            ui.colored_label(
+                                t.muted,
+                                "Déployez ou annulez les modifications avant ces opérations.",
+                            );
+                        }
+                        ui.add_enabled_ui(!dirty, |ui| {
+                            if btn(ui, "Restaurer") {
+                                action = Some("restore");
+                            }
+                            if btn(ui, "Retirer") {
+                                action = Some("down");
+                            }
+                            if colored(ui, "Purger", RED) {
+                                action = Some("purge");
+                            }
+                        });
+                    });
+                }
+                if !self.issue.is_empty() {
+                    ui.colored_label(RED, &self.issue);
+                } else if let Some(error) = state.errors.get("composeApply") {
+                    ui.colored_label(RED, error);
+                }
+            });
+        if self.contents.is_empty() {
+            cancel = btn(ui, "Fermer");
+        } else if state.pending.contains_key("composeApply") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Opération en cours…");
+            });
+        } else {
+            ui.columns(3, |cols| {
+                let valid = project_name(&self.name) && self.issue.is_empty();
+                for (i, title) in ["Annuler", "Valider", "Déployer"].into_iter().enumerate() {
+                    let mut button = Button::new(title);
+                    if i == 2 {
+                        button = Button::new(RichText::new(title).color(WHITE)).fill(BLUE);
+                    }
+                    let width = cols[i].available_width();
+                    if cols[i]
+                        .add_enabled_ui(i == 0 || valid, |ui| {
+                            ui.add_sized([width, 44.], button).clicked()
+                        })
+                        .inner
+                    {
+                        match i {
+                            0 => cancel = true,
+                            1 => action = Some("validate"),
+                            _ => action = Some("deploy"),
+                        }
+                    }
+                }
+            });
+        }
+        // A centered modal may still use the previous frame's height just
+        // after the keyboard appears. Recheck the focused field once settled.
+        if self.phone_size != size && !ui.ctx().content_rect().contains_rect(body.inner_rect) {
+            ui.ctx().request_repaint();
+        } else {
+            self.phone_size = size;
+        }
+        (cancel, action)
+    }
+}
+
+// TextEdit scrolls when the caret moves. An IME resize can hide a stationary
+// caret too, so reveal it once on resize without fighting subsequent drags.
+fn phone_edit(ui: &mut Ui, editor: TextEdit<'_>, previous: Vec2) -> bool {
+    let output = editor
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 13))
+        .show(ui);
+    if output.response.has_focus()
+        && previous != ui.ctx().content_rect().size()
+        && ui.clip_rect().is_positive()
+        && let Some(cursor) = output.cursor_range
+    {
+        let caret = output
+            .galley
+            .pos_from_cursor(cursor.primary)
+            .translate(output.galley_pos.to_vec2());
+        ui.scroll_to_rect(caret.expand(10.), Some(Align::Center));
+    }
+    output.response.changed()
+}
+
+fn phone_picker(ui: &mut Ui, id: &str, items: &[String], index: &mut usize) -> bool {
+    let previous = *index;
+    let width = ui.available_width();
+    let title = |i: usize| {
+        format!(
+            "{}  ·  {}",
+            i + 1,
+            items[i].rsplit('/').next().unwrap_or_default()
+        )
+    };
+    ComboBox::from_id_salt(id)
+        .width(width)
+        .truncate()
+        .height((ui.ctx().content_rect().height() * 0.45).clamp(60., 285.))
+        .selected_text(title(previous))
+        .show_ui(ui, |ui| {
+            ui.set_max_width((width - 20.).max(60.));
+            for i in 0..items.len() {
+                if ui
+                    .add(Button::selectable(*index == i, title(i)).wrap())
+                    .clicked()
+                {
+                    *index = i;
+                }
+            }
+        });
+    *index != previous
 }
 
 impl Pilot {
@@ -539,9 +872,20 @@ impl Pilot {
         let mut cancel = false;
         let mut action = None;
         let blocked = self.busy() || self.state.confirm.is_some();
+        let phone = ctx.content_rect().width() < 900.0;
         let modal = Modal::new(Id::new("compose-editor"))
-            .frame(t.panel())
+            .frame(if phone {
+                t.panel().inner_margin(12)
+            } else {
+                t.panel()
+            })
             .show(ctx, |ui| {
+                if phone {
+                    (cancel, action) = ui
+                        .add_enabled_ui(!blocked, |ui| e.phone_ui(ui, t, &self.state))
+                        .inner;
+                    return;
+                }
                 ui.set_width(740.);
                 let title = if e.fresh {
                     "Nouveau projet Compose"
@@ -718,5 +1062,45 @@ mod tests {
         e.refresh();
         assert!(e.parsed.is_none() && e.fields.is_none());
         assert!(project_name("media-lab_2") && !project_name("../media"));
+    }
+
+    #[test]
+    fn phone_form_and_yaml_fit_after_keyboard_resize() {
+        let ctx = Context::default();
+        visuals::init(&ctx, false);
+        let theme = Theme::new(false);
+        let state = Session::default();
+        let project = json!({"name":"media","files":[format!("/srv/{}/compose.yaml","a".repeat(90)),"/srv/override.yml"]});
+        let mut editor = Editor::new(Some(&project));
+        editor.loaded(json!({"contents":[EXAMPLE,EXAMPLE]}));
+        editor.adding = true;
+        editor.reveal = true;
+        for size in [
+            vec2(320., 620.),
+            vec2(320., 180.),
+            vec2(390., 844.),
+            vec2(520., 270.),
+        ] {
+            for yaml in [false, true] {
+                editor.yaml = yaml;
+                let viewport = Rect::from_min_size(Pos2::ZERO, size);
+                let mut bounds = Rect::NOTHING;
+                for _ in 0..3 {
+                    let _ = ctx.run(
+                        RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let modal = Modal::new(Id::new("compose-editor"))
+                                .frame(theme.panel().inner_margin(12))
+                                .show(ctx, |ui| editor.phone_ui(ui, theme, &state));
+                            bounds = modal.response.rect;
+                        },
+                    );
+                }
+                assert!(viewport.contains_rect(bounds), "{size:?} {bounds:?}");
+            }
+        }
     }
 }

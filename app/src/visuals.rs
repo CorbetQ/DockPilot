@@ -443,9 +443,11 @@ impl Pilot {
             centered(&form,b.center()+vec2(11.,0.),if key{"Clé SSH"}else{"Mot de passe"},13.,c,true);
             if hit(&form,b,i).clicked()&&!active{f.by_key=key;f.password.clear();f.show=false;}
         }
+        #[cfg(not(target_os = "android"))]
         if f.by_key{
             let file=box_at(a,0.,335.,w,31.);
             let title=std::path::Path::new(&f.key).file_name().and_then(|n|n.to_str()).unwrap_or("Choisir la clé privée…");
+            #[cfg(not(target_os = "android"))]
             if form.put(file,Button::new(title)).clicked()&&let Some(path)=rfd::FileDialog::new().set_title("Choisir la clé privée SSH").pick_file(){f.key=path.display().to_string()}
         }
         let y=if f.by_key{373.}else{347.};
@@ -461,7 +463,7 @@ impl Pilot {
         let demo=box_at(a,0.,y+133.,w,28.);
         centered(&form,demo.center(),"Explorer la démo   ›",13.,t.primary,true);
         if hit(&form,demo,"demo").clicked(){show_demo=true}
-        label(ui,pos2(x,screen.bottom()-22.),"DockPilot 2.0  ·  Rust",12.,t.muted,false);
+        label(ui,pos2(x,screen.bottom()-22.),concat!("DockPilot ", env!("CARGO_PKG_VERSION"), "  ·  Rust"),12.,t.muted,false);
         right(ui,pos2(screen.right()-x,screen.bottom()-22.),"Auxiliaire Linux temporaire via SSH  ·  Le secret n’est jamais enregistré.",12.,t.muted,false);
         if f.help{
             let popup=Modal::new(Id::new("help_dialog")).frame(t.panel()).show(ctx,|ui|{

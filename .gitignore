@@ -6,3 +6,7 @@
 *.key
 *.pem
 .env
+*.jks
+*.keystore
+*.apk
+*.idsig

@@ -49,8 +49,10 @@ fn triangle(
     let bounds = Rect::from_points(&[a.pos, b.pos, c.pos]).intersect(clip);
     let solid = a.color == b.color && b.color == c.color;
     let fixed = (a.uv == b.uv && b.uv == c.uv).then(|| sample(texture, a.uv));
-    for y in bounds.top().floor() as usize..(bounds.bottom().ceil() as usize).min(HEIGHT) {
-        for x in bounds.left().floor() as usize..(bounds.right().ceil() as usize).min(WIDTH) {
+    for y in bounds.top().floor() as usize..(bounds.bottom().ceil() as usize).min(canvas.height()) {
+        for x in
+            bounds.left().floor() as usize..(bounds.right().ceil() as usize).min(canvas.width())
+        {
             let at = pos2(x as f32 + 0.5, y as f32 + 0.5);
             let weights = [
                 edge(b.pos, c.pos, at),
@@ -87,7 +89,7 @@ fn triangle(
     }
 }
 
-fn capture(name: &str, demo: bool) {
+fn capture(name: &str, demo: bool, width: usize, height: usize) {
     let ctx = Context::default();
     let mut app = Pilot::new(&ctx);
     // Never use persisted addresses or credentials in distributable screenshots.
@@ -102,8 +104,8 @@ fn capture(name: &str, demo: bool) {
         app.state.demo = Some(Default::default());
     }
     let mut atlas = Atlas::new();
-    let size = vec2(WIDTH as f32, HEIGHT as f32);
-    let mut canvas = ColorImage::filled([WIDTH, HEIGHT], Color32::WHITE);
+    let size = vec2(width as f32, height as f32);
+    let mut canvas = ColorImage::filled([width, height], Color32::WHITE);
     for frame in 0..5 {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -161,8 +163,8 @@ fn capture(name: &str, demo: bool) {
     image::save_buffer(
         dir.join(name),
         &rgb,
-        WIDTH as u32,
-        HEIGHT as u32,
+        width as u32,
+        height as u32,
         image::ColorType::Rgb8,
     )
     .unwrap();
@@ -171,8 +173,11 @@ fn capture(name: &str, demo: bool) {
 #[test]
 #[ignore = "Creates visual regression artifacts"]
 fn snapshots() {
-    capture("connexion.png", false);
-    capture("dashboard.png", true);
+    capture("connexion.png", false, WIDTH, HEIGHT);
+    capture("dashboard.png", true, WIDTH, HEIGHT);
+    capture("android-login.png", false, 390, 844);
+    capture("android-dashboard.png", true, 390, 844);
+    capture("android-small.png", false, 320, 640);
 }
 
 /// Exercise the actual egui hit targets, including the overlay on top of the table.

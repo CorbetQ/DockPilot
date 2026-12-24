@@ -127,13 +127,16 @@ async fn download(ssh: &Session, cmd: &str, destination: &Path) -> Result<()> {
     let dir = destination
         .parent()
         .context("Dossier de destination invalide.")?;
-    // Only replace an existing file after the entire transfer has succeeded.
+    // Publish only a complete transfer. Android has no overwrite confirmation.
     let tmp = NamedTempFile::new_in(dir)?;
     let mut file = File::from_std(tmp.reopen()?);
     stream(ssh, cmd, vec![], 8u64 << 30, 900, &mut file).await?;
     file.flush().await?;
     file.sync_all().await?;
     drop(file);
+    #[cfg(target_os = "android")]
+    tmp.persist_noclobber(destination)?;
+    #[cfg(not(target_os = "android"))]
     tmp.persist(destination)?;
     Ok(())
 }
@@ -162,6 +165,12 @@ pub(super) async fn service(ssh: &Session, op: &str, p: &Value) -> Result<Value>
                 Path::new(text(p, "destination")?),
             )
             .await?;
+            #[cfg(target_os = "android")]
+            return Ok(Value::String(format!(
+                "Fichier enregistré dans {}",
+                text(p, "destination")?
+            )));
+            #[cfg(not(target_os = "android"))]
             Ok(Value::Bool(true))
         }
         "preview" => {

@@ -7,13 +7,13 @@ mod tests;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use russh::{
     Channel, ChannelMsg, ChannelWriteHalf, Disconnect, client,
-    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key},
+    keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -31,6 +31,8 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(not(target_os = "android"))]
+use std::env;
 const MIB: usize = 1024 * 1024;
 const DOCKER: &str = "docker --host unix:///var/run/docker.sock";
 const MISMATCH: &str = "Empreinte SSH modifiée. Connexion bloquée. Vérifiez le serveur avant de réinitialiser la confiance.";
@@ -52,6 +54,9 @@ struct Settings {
 }
 
 fn settings_path() -> Result<PathBuf> {
+    #[cfg(target_os = "android")]
+    let dir = crate::android::data_dir().context("Dossier privé inaccessible.")?;
+    #[cfg(not(target_os = "android"))]
     let dir = env::var_os("APPDATA")
         .or_else(|| env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
@@ -163,16 +168,26 @@ async fn login(
     let key = match text(&p, "method")? {
         "password" if !password.is_empty() => None,
         "key" => {
-            let file = PathBuf::from(text(&p, "keyPath")?);
+            let key_input = text(&p, "keyPath")?.to_owned();
             let phrase = (!password.is_empty()).then(|| password.to_owned());
             let key = task::spawn_blocking(move || {
-                let info = fs::metadata(&file).context("Clé privée SSH inaccessible.")?;
-                ensure!(
-                    info.is_file() && info.len() <= MIB as u64,
-                    "Fichier de clé SSH invalide."
-                );
-                load_secret_key(file, phrase.as_deref())
-                    .map_err(|_| anyhow!("Clé SSH illisible ou phrase secrète incorrecte."))
+                #[cfg(target_os = "android")]
+                {
+                    ensure!(key_input.len() <= MIB, "Clé SSH trop volumineuse.");
+                    russh::keys::decode_secret_key(&key_input, phrase.as_deref())
+                        .map_err(|_| anyhow!("Clé SSH illisible ou phrase secrète incorrecte."))
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let file = PathBuf::from(key_input);
+                    let info = fs::metadata(&file).context("Clé privée SSH inaccessible.")?;
+                    ensure!(
+                        info.is_file() && info.len() <= MIB as u64,
+                        "Fichier de clé SSH invalide."
+                    );
+                    russh::keys::load_secret_key(file, phrase.as_deref())
+                        .map_err(|_| anyhow!("Clé SSH illisible ou phrase secrète incorrecte."))
+                }
             })
             .await??;
             Some(key)
@@ -358,7 +373,10 @@ async fn stop_guard(mut guard: SshChannel) {
     let _ = timeout(Duration::from_secs(1), guard.close()).await;
 }
 
-async fn deploy(ssh: Session, agents: &Path) -> Result<Remote> {
+async fn deploy(
+    ssh: Session,
+    #[cfg(any(test, not(target_os = "android")))] agents: &Path,
+) -> Result<Remote> {
     let check =
         format!("{DOCKER} version --format '{{{{.Server.Version}}}}' >/dev/null && uname -m");
     let arch = run(&ssh, &check, vec![], 128, 15).await.context(
@@ -369,10 +387,15 @@ async fn deploy(ssh: Session, agents: &Path) -> Result<Remote> {
         "aarch64" | "arm64" => "aarch64",
         _ => bail!("Le serveur doit être sous Linux x86_64 ou ARM64."),
     };
-    let file = agents.join(format!("dockpilot-agent-{arch}"));
-    let binary = tokio::fs::read(file)
-        .await
-        .context("Auxiliaire Linux absent. Extrayez tout le ZIP, y compris le dossier agents.")?;
+    #[cfg(all(target_os = "android", not(test)))]
+    let binary = crate::android::agent(arch)?;
+    #[cfg(any(test, not(target_os = "android")))]
+    let binary = {
+        let file = agents.join(format!("dockpilot-agent-{arch}"));
+        tokio::fs::read(file).await.context(
+            "Auxiliaire Linux absent. Extrayez tout le ZIP, y compris le dossier agents.",
+        )?
+    };
     ensure!(!binary.is_empty(), "Auxiliaire Linux vide.");
     let (guard, dir) = timeout(Duration::from_secs(15), start_guard(&ssh))
         .await?
@@ -407,12 +430,17 @@ pub async fn connect(
     verify: impl FnOnce(String) -> bool + Send + 'static,
 ) -> Result<Remote> {
     let session = login(p, verify, &settings_path()?).await?;
-    let exe = env::current_exe()?;
-    let agents = exe
-        .parent()
-        .context("Dossier de l’application introuvable.")?
-        .join("agents");
-    deploy(session, &agents).await
+    #[cfg(all(target_os = "android", not(test)))]
+    return deploy(session).await;
+    #[cfg(any(test, not(target_os = "android")))]
+    {
+        let exe = std::env::current_exe()?;
+        let agents = exe
+            .parent()
+            .context("Dossier de l’application introuvable.")?
+            .join("agents");
+        deploy(session, &agents).await
+    }
 }
 
 pub struct Remote {

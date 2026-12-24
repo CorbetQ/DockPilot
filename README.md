@@ -1,53 +1,74 @@
-# DockPilot 2.0 pour Windows 11 ARM64
+# DockPilot 2.1 pour Windows et Android ARM64
 
-DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC Windows ARM64. L’application de bureau et l’auxiliaire Linux sont écrits en Rust. L’interface native utilise egui et eframe avec Direct3D 12 sous Windows. Vous pouvez lancer la démo sans serveur, puis vous connecter par SSH lorsque vous êtes prêt.
+DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Explorer la démo** permet de découvrir les commandes sans serveur.
 
-## Télécharger et vérifier la version portable
+| Appareil | Fichier à installer | Prérequis |
+| --- | --- | --- |
+| PC | `DockPilot-Windows-ARM64.zip` | Windows 11 ARM64, Direct3D 12 |
+| Téléphone ou tablette | `DockPilot-Android-ARM64.apk` | Android 8 ou supérieur, `arm64-v8a`, OpenGL ES 3.0 |
 
-1. Connectez-vous à GitHub et ouvrez [DockPilot Windows ARM64 dans GitHub Actions](https://github.com/CorbetQ/DockPilot/actions/workflows/windows-arm64.yml).
-2. Choisissez une exécution réussie de la branche `main`, vérifiez le commit et consultez le résumé de la signature. Dans **Artifacts**, téléchargez **DockPilot-Windows-ARM64**. Seul cet artefact regroupe le programme Windows et les deux auxiliaires Linux.
-3. Extrayez l’archive fournie par GitHub dans un dossier vide. Vous devez y trouver `DockPilot-Windows-ARM64.zip`, `SHA256SUMS.txt` et l’attestation `provenance.jsonl`. Si l’artefact manque, vérifiez que l’étape de signature a réussi et que le téléchargement n’a pas expiré.
+Les deux distributions embarquent les auxiliaires Linux x86_64 et ARM64. L’APK utilise `NativeActivity` et cible l’API Android 35.
 
-Ouvrez PowerShell dans ce dossier. Vérifiez la somme de contrôle du ZIP intérieur et comparez-la également à celle du résumé de l’exécution GitHub.
+## Télécharger et vérifier une version
+
+Dans [GitHub Releases](https://github.com/CorbetQ/DockPilot/releases), choisissez le tag voulu et vérifiez s’il s’agit d’une préversion. Pour suivre l’exemple de vérification ci-dessous, téléchargez dans un dossier vide le ZIP Windows, l’APK Android, `SHA256SUMS.txt` et `provenance.jsonl` de la même version.
+
+Pour une compilation de `main`, ouvrez [GitHub Actions](https://github.com/CorbetQ/DockPilot/actions/workflows/windows-arm64.yml), connectez-vous et choisissez une exécution réussie. Vérifiez le commit et le résumé de signature. Sous **Artifacts**, téléchargez **DockPilot-distribution** et extrayez cette archive pour retrouver les quatre fichiers. Si l’artefact manque, vérifiez le journal de l’exécution et la date d’expiration.
+
+### Vérification avec PowerShell
+
+Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. Dans le dossier des quatre fichiers, remplacez `v2.1.0` par le tag téléchargé. Pour un artefact de `main`, affectez `'refs/heads/main'` à `$ref`. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
 
 ```powershell
-$zip = ".\DockPilot-Windows-ARM64.zip"
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-$expected = ((Get-Content .\SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
-if ($hash -ne $expected) { throw "Somme SHA-256 incorrecte" }
-$hash
-```
-
-GitHub Actions atteste le ZIP et l’exécutable puis vérifie leur provenance avec le commit de la compilation. Une [version récente de GitHub CLI](https://cli.github.com/) permet de vérifier que les fichiers proviennent du dépôt attendu. Utilisez `gh auth login` si nécessaire.
-
-```powershell
-gh attestation verify $zip --repo CorbetQ/DockPilot --bundle .\provenance.jsonl --source-ref refs/heads/main --signer-workflow CorbetQ/DockPilot/.github/workflows/windows-arm64.yml
-if ($LASTEXITCODE -ne 0) { throw "Provenance du ZIP non vérifiée" }
+$ErrorActionPreference = 'Stop'
+$tag = 'v2.1.0'
+$ref = "refs/tags/$tag"
+$repo = 'CorbetQ/DockPilot'
+$workflow = "$repo/.github/workflows/windows-arm64.yml"
+$zip = 'DockPilot-Windows-ARM64.zip'
+$sums = @(Get-Content -LiteralPath .\SHA256SUMS.txt)
+function Test-DockPilotProvenance([string]$Path) {
+    gh attestation verify $Path --repo $repo --bundle .\provenance.jsonl --source-ref $ref --signer-workflow $workflow
+    if ($LASTEXITCODE -ne 0) { throw "Provenance non vérifiée pour $Path" }
+}
+foreach ($file in @($zip, 'DockPilot-Android-ARM64.apk')) {
+    $pattern = '^[0-9a-f]{64}\s+\*?' + [regex]::Escape($file) + '$'
+    $line = @($sums -match $pattern)
+    if ($line.Count -ne 1) { throw "Somme absente ou ambiguë pour $file" }
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    if ($hash -ne $line[0].Substring(0, 64)) { throw "Somme SHA-256 incorrecte pour $file" }
+    Test-DockPilotProvenance $file
+}
 Expand-Archive -LiteralPath $zip -DestinationPath .\Application
 $exe = ".\Application\DockPilot\DockPilot.exe"
-gh attestation verify $exe --repo CorbetQ/DockPilot --bundle .\provenance.jsonl --source-ref refs/heads/main --signer-workflow CorbetQ/DockPilot/.github/workflows/windows-arm64.yml
-if ($LASTEXITCODE -ne 0) { throw "Provenance de l’exécutable non vérifiée" }
+Test-DockPilotProvenance $exe
 Get-AuthenticodeSignature $exe | Format-List Status,StatusMessage,SignerCertificate,TimeStamperCertificate
 ```
 
-### Comprendre la signature Windows
+### Installer sous Windows
 
 L’attestation GitHub documente l’origine de la compilation. Windows évalue séparément la signature Authenticode de `DockPilot.exe` et la confiance accordée à son éditeur.
 
 - **Signature de test** — En l’absence de certificat PFX configuré, le workflow crée un certificat auto-signé `DockPilot Test Build` et joint `SIGNATURE-TEST.txt`. Windows peut afficher un éditeur inconnu ou une chaîne non approuvée. **N’installez jamais ce certificat de test dans les autorités racines de confiance.** Réservez cette version aux essais si vous avez vérifié sa provenance.
 - **Signature avec certificat PFX** — Lorsqu’un certificat de signature de code est configuré, le workflow exige une signature SHA‑256 valide et horodatée. Vérifiez que Windows affiche `Valid` et que l’éditeur correspond à celui attendu. La réputation SmartScreen reste une vérification distincte.
 
-En cas d’empreinte de fichier incorrecte, de signature altérée ou d’origine inattendue, interrompez le lancement.
+Si une empreinte, une signature ou la provenance est incorrecte, interrompez l’installation. Sinon, extrayez tout le ZIP Windows si vous n’avez pas utilisé les commandes précédentes. Gardez `DockPilot.exe` et le sous-dossier `agents` ensemble dans le dossier `DockPilot`, puis lancez l’exécutable.
+
+### Installer et mettre à jour sous Android
+
+Transférez l’APK vérifié sur l’appareil et ouvrez-le. Si Android le demande, autorisez temporairement l’installation depuis cette source, puis retirez cette autorisation. Pour installer une mise à jour par-dessus la version existante, Android exige une signature compatible.
+
+Les APK de test utilisent une nouvelle clé à chaque compilation. Si la clé change, désinstallez la version précédente avant d’installer la suivante. **La désinstallation efface la configuration locale, les empreintes SSH et les exports de DockPilot.** Copiez les fichiers à conserver hors du dossier de l’application avant cette opération.
 
 ## Premier lancement et connexion SSH
 
-**Extrayez tout le ZIP intérieur** si vous n’avez pas utilisé les commandes précédentes. Dans le dossier `DockPilot`, gardez `DockPilot.exe` et le sous-dossier `agents` ensemble. Lancez l’exécutable. **Explorer la démo** ouvre un serveur fictif. Toutes les modifications de la démo restent en mémoire et disparaissent en quittant la session. Le terminal réel et les transferts de fichiers sont réservés aux connexions SSH.
+Dans la démo, les modifications restent en mémoire et disparaissent en quittant la session. Le terminal réel et les transferts de fichiers nécessitent une connexion SSH.
 
 ### Préparer le serveur
 
 | Fonction | Prérequis |
 | --- | --- |
-| Connexion | Linux x86_64 ou ARM64, SSH accessible depuis le PC sur le réseau local ou via un VPN, compte autorisé à gérer Docker |
+| Connexion | Linux x86_64 ou ARM64, SSH accessible depuis l’appareil sur le réseau local ou via un VPN, compte autorisé à gérer Docker |
 | Auxiliaire temporaire | Dossier personnel du compte SSH accessible en écriture et autorisant l’exécution, shell compatible et outils usuels dont `uname`, `mktemp`, `cat`, `wc` et `chmod` |
 | Conteneurs | Client Docker et Docker Engine local accessible sur `/var/run/docker.sock` |
 | Projets | Module Docker Compose v2 et permissions sur les fichiers concernés et sur `/opt/dockpilot` |
@@ -61,13 +82,13 @@ docker --host unix:///var/run/docker.sock version
 docker compose version
 ```
 
-Docker reste sur le serveur. Seul le port SSH est nécessaire à l’administration. Une interface web de service doit aussi être accessible depuis le navigateur du PC. Gardez le socket Docker privé. Un accès à ce socket permet de prendre un contrôle très étendu sur le serveur.
+Docker reste sur le serveur. Seul le port SSH est nécessaire à l’administration. Une interface web de service doit aussi être accessible depuis le navigateur de l’appareil. Gardez le socket Docker privé. Un accès à ce socket permet de prendre un contrôle très étendu sur le serveur.
 
 ### Vérifier l’identité du serveur
 
 1. Entrez son adresse IPv4 ou IPv6, le port SSH (généralement `22`) et l’identifiant autorisé, par défaut `root`.
-2. Choisissez **Clé SSH** ou **Mot de passe**. Pour une clé privée locale, saisissez sa phrase secrète si elle est chiffrée. Privilégiez une clé déjà autorisée et conservez les restrictions SSH de votre serveur.
-3. Cliquez sur **Se connecter**. Au premier accès, comparez l’empreinte SHA‑256 affichée avec celle lue sur la console du serveur ou communiquée par son administrateur via un canal indépendant. Pour une clé d’hôte Ed25519, utilisez la commande ci-dessous. Adaptez le nom du fichier à l’algorithme présenté.
+2. Choisissez **Clé SSH** ou **Mot de passe**. Sous Windows, sélectionnez le fichier de clé privée. Sous Android, seul le bouton **Coller la clé privée SSH** importe la clé en mémoire temporaire. **Videz le presse-papiers après le collage** et évitez les presse-papiers partagés ou synchronisés. Si la clé est chiffrée, indiquez sa phrase secrète. Conservez les restrictions SSH du serveur.
+3. Sélectionnez **Se connecter**. Au premier accès, comparez l’empreinte SHA‑256 affichée avec celle lue sur la console du serveur ou communiquée par son administrateur via un canal indépendant. Pour une clé d’hôte Ed25519, utilisez la commande ci-dessous. Adaptez le nom du fichier à l’algorithme présenté.
 
 ```sh
 ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub
@@ -80,10 +101,12 @@ Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Le s
 ## Utilisation quotidienne
 
 - **Vue d’ensemble** rassemble les indicateurs du serveur et les conteneurs. L’inventaire s’actualise environ toutes les 15 secondes.
-- **Conteneurs** s’ouvre aussi avec **Ctrl + K** et donne accès aux commandes de démarrage, d’arrêt et de redémarrage, aux journaux et aux ports publiés. Choisissez le bon protocole web pour ouvrir le service dans le navigateur.
+- **Conteneurs** donne accès aux commandes de démarrage, d’arrêt et de redémarrage, aux journaux et aux ports publiés. Sous Windows, **Ctrl + K** ouvre cette vue. Choisissez le bon protocole web pour ouvrir le service dans le navigateur.
 - **Fichiers** permet de parcourir et de télécharger les fichiers d’un conteneur démarré, y compris les volumes montés. L’aperçu accepte les textes UTF‑8 jusqu’à 256 Kio. Les liens symboliques et les chemins `/proc`, `/sys` et `/dev` sont exclus. Un téléchargement est limité à 8 Gio et 15 minutes.
 - **Terminal** ouvre `/bin/sh` dans le conteneur en cours d’exécution. Les commandes peuvent modifier ses fichiers et les volumes. Les images minimales sans shell ne permettent pas cette fonction ni l’exploration des fichiers. La lecture des fichiers requiert également `cat`.
 - **Stockage** présente les systèmes de fichiers, les images et les volumes. Certains pilotes de stockage ne communiquent pas la taille des volumes.
+
+Sous Android, les téléchargements et exports vont dans `Android/data/com.corbetq.dockpilot/files/Download`, dossier propre à l’application. Certains gestionnaires de fichiers limitent l’accès à `Android/data`. Si le stockage externe est indisponible, DockPilot utilise son stockage interne.
 
 Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez les exports, les fichiers téléchargés et les configurations YAML. Le téléchargement conserve les octets du fichier original.
 
@@ -97,7 +120,7 @@ Pour un service géré par Compose, ouvrez **Projets Compose**. Choisissez un pr
 
 | Action | Conséquence |
 | --- | --- |
-| Arrêter un conteneur | Conserve le conteneur pour un redémarrage, sauf suppression automatique configurée dans Docker |
+| Arrêter un conteneur | Conserve le conteneur pour un redémarrage. DockPilot refuse l’arrêt et la suppression si Docker est configuré pour supprimer automatiquement le conteneur |
 | Supprimer un conteneur | Perd les fichiers écrits uniquement dans sa couche locale. Les volumes restent disponibles. Compose pourra recréer un service encore déclaré dans le YAML |
 | Retirer un projet | Retire les conteneurs et réseaux propres au projet et conserve les fichiers et volumes pour un redéploiement |
 | Purger les volumes du projet | Après saisie du nom exact, retire le projet et tente de supprimer les volumes locaux identifiés comme lui appartenant et inutilisés. Les volumes externes, utilisés ou d’origine incertaine et les répertoires montés de l’hôte sont préservés |
@@ -108,17 +131,18 @@ Pour un service géré par Compose, ouvrez **Projets Compose**. Choisissez un pr
 
 Le direct interroge le serveur environ toutes les trois secondes. Certains débits et pourcentages nécessitent deux relevés. Un tiret signale une valeur indisponible. Le disque de la vue d’ensemble correspond au système de fichiers racine `/`. Pour un conteneur, 100 % de processeur correspond à un cœur logique. Un conteneur multicœur peut dépasser 100 %.
 
-Pour poursuivre les mesures lorsque le PC est éteint, ouvrez **Paramètres** et confirmez l’installation du collecteur. DockPilot place une copie de l’auxiliaire Rust dans `/usr/local/lib/dockpilot-monitor/` et active `dockpilot-monitor.service` et `dockpilot-monitor.timer`. Le collecteur s’exécute localement, sans secret SSH enregistré ni port réseau supplémentaire.
+Pour poursuivre les mesures lorsque l’application est fermée, ouvrez **Paramètres** et confirmez l’installation du collecteur. DockPilot place une copie de l’auxiliaire Rust dans `/usr/local/lib/dockpilot-monitor/` et active `dockpilot-monitor.service` et `dockpilot-monitor.timer`. Le collecteur s’exécute sur le serveur, sans secret SSH enregistré ni port réseau supplémentaire.
 
 Les relevés par minute sont conservés sept jours, puis regroupés en moyennes horaires jusqu’à trente jours. L’historique d’un conteneur suit son identifiant et recommence lors d’une recréation. La désinstallation depuis les paramètres retire le programme du collecteur et les unités systemd. La base SQLite reste sur le serveur et sa rotation automatique s’arrête.
 
-## Passer de DockPilot 1 à DockPilot 2
+## Conserver ses données lors d’une mise à jour
 
-Fermez l’ancienne application et extrayez la nouvelle version dans un dossier séparé. Le PC n’a plus besoin d’Electron et le serveur peut exécuter les fonctions de DockPilot 2 sans Python. Les commandes Docker et Compose restent nécessaires.
+Sous Windows, fermez l’ancienne application et extrayez la nouvelle version dans un dossier séparé. Depuis DockPilot 2, le PC peut se passer d’Electron et le serveur de Python. Les commandes Docker et Compose restent nécessaires. Sous Android, conservez la même clé de signature pour les mises à jour.
 
 | Emplacement | Données existantes |
 | --- | --- |
-| `%APPDATA%\DockPilot\servers.json` | Dernier serveur, port, utilisateur et empreintes SSH approuvées. Le format de la version 1 est repris |
+| `%APPDATA%\DockPilot\servers.json` sous Windows | Dernier serveur, port, utilisateur et empreintes SSH approuvées. Le format de la version 1 est repris |
+| Stockage interne de DockPilot sous Android | Profil de connexion et empreintes SSH propres à l’appareil |
 | `/opt/dockpilot/projects/<projet>/compose.yaml` | Projets créés avec DockPilot. Les projets détectés ailleurs continuent à utiliser leurs propres fichiers vérifiés |
 | `/opt/dockpilot/state/<projet>/` | Métadonnées dans `project.json` et dernière configuration sauvegardée dans `previous.json` lorsqu’elle existe. Protégez ce dossier, qui peut contenir des secrets |
 | `/var/lib/dockpilot-monitor/history.sqlite` | Base historique compatible avec le collecteur précédent |
@@ -127,9 +151,9 @@ Pour remplacer le collecteur précédent, choisissez sa mise à jour dans **Para
 
 ## Dépannage
 
-**Empreinte SSH modifiée** — Gardez la connexion bloquée jusqu’à ce que vous ayez identifié la cause et vérifié la nouvelle empreinte indépendamment. Après une réinstallation confirmée du serveur, fermez DockPilot et sauvegardez `%APPDATA%\DockPilot\servers.json`. Retirez uniquement l’entrée de l’hôte concerné dans l’objet `trusted`, par exemple `[192.168.1.42]:22`. Conservez un JSON valide et les empreintes des autres serveurs. Relancez l’application et comparez à nouveau l’empreinte.
+**Empreinte SSH modifiée** — Gardez la connexion bloquée jusqu’à ce que vous ayez identifié la cause et vérifié la nouvelle empreinte indépendamment. Sous Windows, après une réinstallation confirmée du serveur, fermez DockPilot et sauvegardez `%APPDATA%\DockPilot\servers.json`. Retirez uniquement l’entrée de l’hôte concerné dans l’objet `trusted`, par exemple `[192.168.1.42]:22`. Conservez un JSON valide et les empreintes des autres serveurs. Relancez l’application et comparez à nouveau l’empreinte.
 
-**Connexion ou transfert impossible** — Vérifiez l’adresse, le port, le VPN et les permissions Docker. Contrôlez la présence du dossier `agents` à côté de l’exécutable. Vérifiez l’espace disponible dans le dossier personnel SSH et les restrictions de montage comme `noexec`.
+**Connexion ou transfert impossible** — Vérifiez l’adresse, le port, le VPN et les permissions Docker. Sous Windows, contrôlez la présence du dossier `agents` à côté de l’exécutable. Sous Android, les auxiliaires sont inclus dans l’APK. Vérifiez l’espace disponible dans le dossier personnel SSH et les restrictions de montage comme `noexec`.
 
 **Projet non modifiable** — Vérifiez les permissions et le répertoire de travail Compose. Les fichiers liés symboliquement, les chemins ambigus et les projets de plus de 16 fichiers ou 4 Mio peuvent être refusés. Rechargez le projet si ses fichiers ont changé sur le serveur.
 
@@ -177,7 +201,7 @@ cargo build --locked --release -p dockpilot-agent --target "$arch-unknown-linux-
 cp "target/$arch-unknown-linux-musl/release/dockpilot-agent" "dockpilot-agent-$arch"
 ```
 
-Copiez `dockpilot-agent-x86_64` et `dockpilot-agent-aarch64` dans le dossier `agents` du bureau. L’argument `collect` est réservé au service systemd installé. Il écrit un relevé dans la base du serveur.
+Rassemblez `dockpilot-agent-x86_64` et `dockpilot-agent-aarch64` dans le dossier `agents` du bureau ou dans le répertoire indiqué par `AGENTS_DIR` pour Android. L’argument `collect` est réservé au service systemd installé. Il écrit un relevé dans la base du serveur.
 
 Pour les tests d’intégration Docker, utilisez un moteur Linux réservé aux essais, Compose v2 et une image locale contenant `/bin/sleep`. Les tests créent et retirent des ressources temporaires sur ce moteur.
 
@@ -186,8 +210,36 @@ DOCKPILOT_DOCKER_TEST_IMAGE=busybox:1.37 cargo test --locked -p dockpilot-agent 
 DOCKPILOT_MONITOR_TEST_IMAGE=busybox:1.37 cargo test --locked -p dockpilot-agent monitor::tests -- --ignored
 ```
 
-### Construire et signer avec GitHub Actions
+### Application Android ARM64
 
-Le [workflow Windows ARM64](.github/workflows/windows-arm64.yml) prévoit des compilations Linux x86_64 et ARM64, les tests du bureau et une ouverture réelle de sa fenêtre sur Windows ARM64, puis l’assemblage, la signature et l’attestation sur `main`. Il peut être lancé manuellement depuis **Actions** ou par les modifications prévues sur cette branche. Vérifiez chaque résultat dans le journal de l’exécution correspondante.
+Sur Linux x86_64, installez un JDK, `zip`, le SDK Android avec la plateforme 35, les Build Tools 35.0.0 et le NDK 28.2.13676358. Adaptez les chemins suivants. Le dossier `AGENTS_DIR` doit contenir les deux binaires Linux avant la compilation.
 
-Pour la signature de publication, configurez les secrets GitHub Actions `WINDOWS_CERTIFICATE_BASE64` (contenu binaire du PFX encodé en Base64, avec clé privée de signature de code) et `WINDOWS_CERTIFICATE_PASSWORD` (mot de passe du PFX). Gardez ces valeurs hors du dépôt, des journaux et des artefacts. Sans PFX configuré, la signature de test est utilisée. Un PFX fourni mais invalide fait échouer la signature de publication.
+```sh
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+export AGENTS_DIR="$PWD/target/agents"
+rustup target add aarch64-linux-android
+bash android/build.sh
+```
+
+Le script produit `target/android/arm64-v8a/unsigned.apk`. Signez-le avec votre magasin de clés et vérifiez le résultat avant installation. Remplacez le chemin et l’alias dans cet exemple. Laissez `apksigner` demander les mots de passe.
+
+```sh
+signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+"$signer" sign --ks "$HOME/keys/dockpilot.p12" --ks-key-alias dockpilot \
+  --out DockPilot-Android-ARM64.apk target/android/arm64-v8a/unsigned.apk
+"$signer" verify --verbose --print-certs DockPilot-Android-ARM64.apk
+```
+
+### Publication et signature avec GitHub Actions
+
+Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Sur `main`, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
+
+Configurez les secrets de signature dans **Settings → Secrets and variables → Actions**. Gardez les clés privées, les magasins de clés et les mots de passe hors du dépôt, des journaux et des artefacts.
+
+| Plateforme | Secrets GitHub Actions |
+| --- | --- |
+| Windows | `WINDOWS_CERTIFICATE_BASE64` contient le PFX de signature de code avec sa clé privée, encodé en Base64. `WINDOWS_CERTIFICATE_PASSWORD` contient son mot de passe. Sans PFX, le workflow crée un certificat de test. Un PFX invalide bloque la signature. |
+| Android | `ANDROID_KEYSTORE_BASE64` contient le magasin PKCS12 ou JKS encodé en Base64. Configurez aussi `ANDROID_KEYSTORE_PASSWORD` et `ANDROID_KEY_ALIAS`. `ANDROID_KEY_PASSWORD` est facultatif et reprend par défaut le mot de passe du magasin. |
+
+Si tous les secrets Android sont absents, le workflow génère une clé de test temporaire par compilation. Une configuration incomplète bloque la signature. Pour faciliter les mises à jour, configurez une clé stable dès la première publication et sauvegardez-la en lieu sûr.

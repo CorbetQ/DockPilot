@@ -14,6 +14,8 @@ pub struct Terminal {
     selection: Option<(Cell, Cell)>,
     first: bool,
     transcript: Option<String>,
+    command: String,
+    drag_remainder: f32,
 }
 
 impl Default for Terminal {
@@ -23,6 +25,8 @@ impl Default for Terminal {
             selection: None,
             first: true,
             transcript: None,
+            command: String::new(),
+            drag_remainder: 0.,
         }
     }
 }
@@ -199,14 +203,81 @@ impl Terminal {
         out
     }
 
+    fn submit(&mut self, key: Key, mods: Modifiers) -> String {
+        let mut data = String::new();
+        if matches!(key, Key::Enter | Key::Tab) {
+            data = std::mem::take(&mut self.command);
+            // Pasted text must not introduce additional commands or control sequences.
+            data.retain(|c| !c.is_control());
+        } else if key == Key::C && mods.ctrl {
+            self.command.clear();
+        }
+        if let Some(seq) = key_sequence(key, mods, self.parser.screen().application_cursor()) {
+            data.push_str(&seq);
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        self.selection = None;
+        data
+    }
+
+    fn touch_input(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        use egui::{Button, RichText, TextEdit};
+        let mut pressed = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            ui.spacing_mut().button_padding = vec2(2., 4.);
+            let keys = [
+                ("Ctrl+C", Key::C, Modifiers::CTRL),
+                ("Ctrl+D", Key::D, Modifiers::CTRL),
+                ("Tab", Key::Tab, Modifiers::NONE),
+                ("Échap", Key::Escape, Modifiers::NONE),
+                ("Haut", Key::ArrowUp, Modifiers::NONE),
+                ("Bas", Key::ArrowDown, Modifiers::NONE),
+            ];
+            let width = (ui.available_width() - 20.) / keys.len() as f32;
+            for (name, key, mods) in keys {
+                let button = Button::new(RichText::new(name).size(12.)).truncate();
+                if ui.add_sized(vec2(width, 40.), button).clicked() {
+                    pressed = Some((key, mods));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let width = ui.available_width() - ui.spacing().item_spacing.x - 78.;
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.command)
+                    .hint_text("Commande")
+                    .font(egui::TextStyle::Monospace)
+                    .margin(egui::Margin::symmetric(8, 8))
+                    .min_size(vec2(width, 42.))
+                    .desired_width(width - 16.)
+                    .char_limit(65536),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let send = Button::new(RichText::new("Envoyer").color(Color32::WHITE))
+                .fill(super::visuals::BLUE);
+            if ui.add_sized(vec2(78., 42.), send).clicked() || enter {
+                pressed = Some((Key::Enter, Modifiers::NONE));
+            }
+            if pressed.is_some() {
+                edit.request_focus();
+            }
+        });
+        pressed.map(|(key, mods)| self.submit(key, mods))
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<(&'static str, Value)> {
         let mut actions = vec![];
-        let font = FontId::monospace(14.0);
+        let touch = cfg!(target_os = "android") || ui.ctx().content_rect().width() < 900.;
+        let font = FontId::monospace(if touch { 12. } else { 14. });
         let step =
             ui.fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font).ceil() + 2.0));
-        let (outer, response) =
-            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        let area = outer.shrink(12.0);
+        let mut size = ui.available_size();
+        if touch {
+            size.y = (size.y - 82. - 2. * ui.spacing().item_spacing.y).max(44.);
+        }
+        let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let area = outer.shrink(if touch { 6. } else { 12. });
         let cols = ((area.width() / step.x) as u16).clamp(2, 500);
         let rows = ((area.height() / step.y) as u16).clamp(2, 240);
         if (rows, cols) != self.parser.screen().size() {
@@ -214,7 +285,7 @@ impl Terminal {
             self.selection = None;
             actions.push(("terminalResize", json!({"cols":cols,"rows":rows})));
         }
-        if self.first || response.clicked() || response.drag_started() {
+        if !touch && (self.first || response.clicked() || response.drag_started()) {
             response.request_focus();
             self.first = false;
         }
@@ -228,7 +299,17 @@ impl Terminal {
                 self.scroll(lines);
             }
         }
-        if response.dragged()
+        if touch && response.dragged() && !self.parser.screen().alternate_screen() {
+            self.drag_remainder += response.drag_delta().y;
+            let lines = (self.drag_remainder / step.y) as isize;
+            if lines != 0 {
+                self.drag_remainder -= lines as f32 * step.y;
+                self.scroll(lines);
+            }
+        } else if response.drag_stopped() {
+            self.drag_remainder = 0.;
+        } else if !touch
+            && response.dragged()
             && let Some((start, end)) =
                 ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()))
         {
@@ -242,7 +323,7 @@ impl Terminal {
             let (a, b) = (at(start), at(end));
             self.selection = Some((a.min(b), a.max(b)));
         }
-        if response.has_focus() {
+        if !touch && response.has_focus() {
             ui.memory_mut(|mem| {
                 mem.set_focus_lock_filter(
                     response.id,
@@ -262,8 +343,9 @@ impl Terminal {
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, 9, BG);
         let screen = self.parser.screen();
-        let cursor = (response.has_focus() && !screen.hide_cursor() && screen.scrollback() == 0)
-            .then(|| screen.cursor_position());
+        let cursor =
+            ((touch || response.has_focus()) && !screen.hide_cursor() && screen.scrollback() == 0)
+                .then(|| screen.cursor_position());
         for row in 0..rows {
             for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
@@ -311,6 +393,9 @@ impl Terminal {
                 }
             }
         }
+        if touch && let Some(data) = self.touch_input(ui) {
+            actions.push(("terminalWrite", json!({"data":data})));
+        }
         actions
     }
 }
@@ -318,6 +403,67 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_terminal_waits_for_enter_or_explicit_send() {
+        let ctx = egui::Context::default();
+        let mut term = Terminal::default();
+        let mut frame = |events: Vec<Event>| {
+            let mut writes = vec![];
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 226.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (op, payload) in term.ui(ui) {
+                        if op == "terminalWrite" {
+                            writes.push(payload["data"].as_str().unwrap().to_owned());
+                        }
+                    }
+                });
+            });
+            writes
+        };
+        let tap = |x| {
+            let pos = egui::pos2(x, 197.);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let enter = |pressed| Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(tap(40.));
+        assert!(frame(vec![Event::Text("pwd".into())]).is_empty());
+        assert_eq!(frame(vec![enter(true), enter(false)]), ["pwd\r"]);
+        assert!(frame(vec![Event::Text("ls".into())]).is_empty());
+        assert_eq!(frame(tap(273.)), ["ls\r"]);
+    }
+
+    #[test]
+    fn touch_input_submits_once_and_keeps_navigation_separate() {
+        let mut term = Terminal::default();
+        term.command.push_str("ls -l");
+        assert_eq!(term.submit(Key::ArrowUp, Modifiers::NONE), "\x1b[A");
+        assert_eq!(term.submit(Key::Enter, Modifiers::NONE), "ls -l\r");
+        assert_eq!(term.submit(Key::Enter, Modifiers::NONE), "\r");
+        term.command.push_str("café\r\n\x1b");
+        assert_eq!(term.submit(Key::Tab, Modifiers::NONE), "café\t");
+        term.command.push_str("abandonner");
+        assert_eq!(term.submit(Key::C, Modifiers::CTRL), "\x03");
+        assert!(term.command.is_empty());
+    }
     #[test]
     fn closed_terminal_preserves_output_and_scrollback() {
         let mut term = Terminal::default();
