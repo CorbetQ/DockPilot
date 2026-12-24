@@ -212,11 +212,11 @@ DOCKPILOT_MONITOR_TEST_IMAGE=busybox:1.37 cargo test --locked -p dockpilot-agent
 
 ### Application Android ARM64
 
-Sur Linux x86_64, installez un JDK, `zip`, le SDK Android avec la plateforme 35, les Build Tools 35.0.0 et le NDK 28.2.13676358. Adaptez les chemins suivants. Le dossier `AGENTS_DIR` doit contenir les deux binaires Linux avant la compilation.
+Sur Linux x86_64, installez un JDK, `zip`, le SDK Android avec la plateforme 35, les Build Tools 35.0.0 et le NDK 29.0.14206865. Adaptez les chemins suivants. Le dossier `AGENTS_DIR` doit contenir les deux binaires Linux avant la compilation.
 
 ```sh
 export ANDROID_HOME="$HOME/Android/Sdk"
-export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
 export AGENTS_DIR="$PWD/target/agents"
 rustup target add aarch64-linux-android
 bash android/build.sh

@@ -129,8 +129,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export VERSION_NAME="${GITHUB_REF_NAME#v}"; fi
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" >/dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          if [[ ! -d "$ANDROID_NDK_HOME" || ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865"
+          fi
           rustup target add "$TARGET"
           bash android/build.sh "$ABI"
       - name: Lancer la version de contrôle sur Android 14
@@ -163,7 +165,10 @@ jobs:
         with:
           name: unsigned-android
       - name: Préparer les outils de signature
-        run: sdkmanager "build-tools;35.0.0" >/dev/null
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
       - id: sign
         name: Signature APK
         env:

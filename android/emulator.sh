@@ -4,7 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../target/android/x86_64"
 tools="$ANDROID_HOME/build-tools/35.0.0"
-export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+tools_dir="$ANDROID_HOME/cmdline-tools/latest/bin"
+if [[ ! -x "$tools_dir/sdkmanager" ]]; then
+  tools_dir=$(dirname "$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)")
+fi
+export PATH="$tools_dir:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
 image='system-images;android-34;default;x86_64'
 sdkmanager "emulator" "platform-tools" "$image" >/dev/null
 echo no | avdmanager create avd --name DockPilotTest -k "$image" --force
