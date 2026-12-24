@@ -111,8 +111,8 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
         }
     } else if name.contains("access") {
         app.form.user = "alex".into();
-        app.form.choose_access = true;
-        app.form.access = super::access::Mode::Sudo;
+        app.form.choose_access = name.contains("methods");
+        app.form.access = super::access::Mode::Su;
     }
     let mut atlas = Atlas::new();
     let size = vec2(width as f32, height as f32);
@@ -191,6 +191,7 @@ fn snapshots() {
     capture("android-small.png", false, 320, 640);
     capture("android-updates.png", true, 390, 844);
     capture("android-access.png", false, 390, 844);
+    capture("android-access-methods.png", false, 390, 844);
     capture("desktop-updates.png", true, WIDTH, HEIGHT);
 }
 

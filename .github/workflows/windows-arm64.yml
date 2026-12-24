@@ -127,7 +127,7 @@ jobs:
           fi
           rustup target add "$TARGET"
           bash android/build.sh "$ABI"
-      - name: Tester l’APK ARM64 sur Android 14
+      - name: Tester l’APK ARM64 sur Android 15
         timeout-minutes: 10
         run: bash android/emulator.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

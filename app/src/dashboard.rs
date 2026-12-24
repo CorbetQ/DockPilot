@@ -1420,10 +1420,12 @@ impl Pilot {
     }
     fn settings(&mut self, ui: &mut Ui, t: Theme) -> bool {
         #[cfg(target_os = "android")]
-        self.notification_settings(ui, t);
+        if self.demo() {
+            self.notification_settings(ui, t);
+        }
         let mut logout = false;
-        let info = &self.state.inv;
         t.panel().show(ui, |ui| {
+            let info = &self.state.inv;
             ui.set_width(ui.available_width());
             heading(
                 ui,
@@ -1467,8 +1469,14 @@ impl Pilot {
                 label(ui, r.left_center(), k, 13., t.muted, false);
                 right(ui, r.right_center(), v, 13., t.text, true);
             }
+            self.account_settings(ui);
             logout = btn(ui, "Déconnexion");
         });
+        self.ssh_root_settings(ui, t);
+        #[cfg(target_os = "android")]
+        if !self.demo() {
+            self.notification_settings(ui, t);
+        }
         t.panel().show(ui,|ui|{
         ui.set_width(ui.available_width());heading(ui,"Suivi continu");
         ui.label("Un relevé par minute pendant 7 jours, puis une moyenne par heure jusqu’à 30 jours. La collecte continue quand le PC est éteint.");

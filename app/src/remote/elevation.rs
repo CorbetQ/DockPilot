@@ -30,6 +30,8 @@ pub(super) enum Input {
 pub(super) struct Session {
     pub client: client::Handle<HostCheck>,
     pub raw_stream: bool,
+    #[cfg(any(test, target_os = "android"))]
+    pub fingerprint: String,
     // Serialize the short authentication phase only. After one failure invalidate
     // credentials so background requests cannot repeatedly try a rejected password.
     auth: Option<Mutex<Option<Elevation>>>,
@@ -152,11 +154,17 @@ IFS= read -r ack && test "$ack" = DP || exit 125
 }
 
 impl Session {
-    pub(super) fn new(client: client::Handle<HostCheck>, auth: Option<Elevation>) -> Self {
+    pub(super) fn new(
+        client: client::Handle<HostCheck>,
+        auth: Option<Elevation>,
+        _fingerprint: String,
+    ) -> Self {
         let raw_stream = matches!(auth, Some(Elevation::Su(_)));
         Self {
             client,
             raw_stream,
+            #[cfg(any(test, target_os = "android"))]
+            fingerprint: _fingerprint,
             auth: auth.map(|auth| Mutex::new(Some(auth))),
         }
     }

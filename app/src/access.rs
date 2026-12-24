@@ -1,8 +1,8 @@
-//! Privilege selection is explicit and lasts only until disconnection.
+//! The SSH account is distinct from the optional elevation to root.
 use super::*;
 use zeroize::Zeroize;
 
-#[derive(Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Mode {
     #[default]
     Direct,
@@ -31,6 +31,59 @@ impl Mode {
 }
 
 impl Login {
+    pub(super) fn select_access(&mut self, mode: Mode) {
+        if self.access == mode {
+            return;
+        }
+        self.admin_password.zeroize();
+        self.separate_password = false;
+        self.error.clear();
+        if mode != Mode::Direct && self.user.trim() == "root" {
+            // Never reuse a root password or private key for another account.
+            self.clear_credentials();
+            self.user.clear();
+        }
+        self.access = mode;
+    }
+
+    pub(super) fn access_tabs(&mut self, ui: &Ui, t: Theme, tabs: Rect) {
+        ui.painter()
+            .rect(tabs, 11, t.bg, (1., t.line), StrokeKind::Inside);
+        let elevated = self.access != Mode::Direct;
+        let split = (tabs.width() * 0.41).round();
+        for (index, title) in ["Accès direct", "Standard puis root"].iter().enumerate() {
+            let item = if index == 0 {
+                box_at(tabs, 0., 0., split, tabs.height())
+            } else {
+                box_at(tabs, split, 0., tabs.width() - split, tabs.height())
+            };
+            let active = elevated == (index == 1);
+            let response = hit(ui, item, ("ssh-account", index));
+            if active || response.hovered() {
+                ui.painter()
+                    .rect_filled(item.shrink(3.), 8, if active { t.soft } else { t.hover });
+            }
+            centered(
+                ui,
+                item.center(),
+                title,
+                if tabs.width() < 276. { 11.5 } else { 13. },
+                if active { t.primary } else { t.body },
+                true,
+            );
+            if response.clicked() && !active {
+                self.select_access(if elevated { Mode::Direct } else { Mode::Su });
+            }
+        }
+    }
+
+    pub(super) fn set_key_auth(&mut self, by_key: bool) {
+        if self.by_key != by_key {
+            self.clear_credentials();
+            self.by_key = by_key;
+        }
+    }
+
     pub(super) fn access_button(&mut self, ui: &mut Ui, t: Theme, r: Rect) {
         let color = if self.access == Mode::Direct {
             t.primary
@@ -101,9 +154,9 @@ impl Pilot {
                         (Mode::Direct,"Garder les droits du compte SSH"),
                         (Mode::Sudo,"Passer root avec sudo"),
                         (Mode::NoPassword,"sudo sans mot de passe"),
-                        (Mode::Su,"Passer root avec su - root"),
+                        (Mode::Su,"Mot de passe root (su - root)"),
                     ] {
-                        ui.radio_value(&mut f.access, mode, name);
+                        if ui.radio(f.access == mode, name).clicked() {f.select_access(mode);}
                     }
                     ui.separator();
                     match f.access {
@@ -115,7 +168,7 @@ impl Pilot {
                             ui.label(if f.reuse_ssh(){"Le mot de passe SSH sera aussi utilisé pour sudo."}else{"Le mot de passe sudo sera demandé à la connexion."});
                         }
                         Mode::NoPassword => { ui.label("Pour les comptes déjà autorisés à utiliser sudo -n sur le serveur."); }
-                        Mode::Su => {ui.label("Le mot de passe root sera demandé séparément à la connexion.");}
+                        Mode::Su => {ui.label("Entrez le mot de passe du compte root en plus de celui du compte standard.");}
                     }
                     ui.add_space(5.);
                     if primary(ui,"Terminé"){f.choose_access=false;}
@@ -168,6 +221,28 @@ impl Pilot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_accounts_and_methods_discards_unrelated_secrets() {
+        let mut f = Login {
+            user: "root".into(),
+            key: "key".into(),
+            password: "pass".into(),
+            ..Default::default()
+        };
+        f.select_access(Mode::Su);
+        assert!(f.user.is_empty() && f.password.is_empty() && f.key.is_empty());
+        assert!(f.needs_prompt());
+        f.user = "alex".into();
+        f.password = "account".into();
+        f.admin_password = "root".into();
+        f.select_access(Mode::Sudo);
+        assert_eq!(f.user, "alex");
+        assert!(f.admin_password.is_empty());
+        assert_eq!(f.access_parameters(), ("sudo", "account".into()));
+        f.set_key_auth(true);
+        assert!(f.password.is_empty() && f.needs_prompt());
+    }
+
     #[test]
     fn credentials_are_scoped_to_the_chosen_method() {
         let mut login = Login {

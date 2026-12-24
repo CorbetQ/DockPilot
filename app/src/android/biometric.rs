@@ -1,0 +1,685 @@
+//! Bind each profile version to a fresh, non-exportable AndroidKeyStore key.
+//! Android authenticates a specific cipher operation. A prompt result without
+//! that same cipher never authorizes reading or writing a profile.
+use super::{ACTIVITY, on_activity, with_activity};
+use jni::{
+    Env, EnvUnowned, JValue, JavaVM,
+    errors::Result as JniResult,
+    jni_sig, jni_str,
+    objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString},
+};
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const STRONG: i32 = 15; // BiometricManager.Authenticators.BIOMETRIC_STRONG
+const AUTH_STRONG: i32 = 2; // KeyProperties.AUTH_BIOMETRIC_STRONG
+const FORMAT: &[u8] = b"DPB1";
+const NONCE: usize = 12;
+const TAG: usize = 16;
+const MAX_PROFILE: usize = 4 * 1024 * 1024;
+const MAX_WAIT: Duration = Duration::from_secs(120);
+const UNAVAILABLE: &str =
+    "Biométrie forte indisponible. Android 11 et un capteur compatible configuré sont nécessaires.";
+const KEY_ERROR: &str =
+    "Clé biométrique absente ou invalidée. Reconnectez-vous par SSH pour réenregistrer ce profil.";
+const OPEN_ERROR: &str = "Impossible de déverrouiller ce profil. Reconnectez-vous par SSH.";
+const SAVE_ERROR: &str = "Impossible de protéger ce profil avec la biométrie.";
+const CANCELLED: &str = "Authentification biométrique annulée.";
+const TIMEOUT: &str = "Délai de vérification biométrique dépassé.";
+
+type SharedObject = Global<JObject<'static>>;
+
+struct Prompt {
+    callback: SharedObject,
+    cipher: SharedObject,
+    signal: SharedObject,
+}
+
+struct Request {
+    prompt: Arc<Prompt>,
+    id: String,
+    encrypting: bool,
+    input: Zeroizing<Vec<u8>>,
+    started: Instant,
+    approval: Option<Result<(), &'static str>>,
+}
+
+// Exactly one pending operation. The Java callback can arrive after cancellation,
+// so every callback checks the Java receiver as well as the operation state.
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+
+fn request() -> MutexGuard<'static, Option<Request>> {
+    REQUEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn alias(id: &str) -> Result<String, String> {
+    if !(1..=128).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("Identifiant de profil incorrect.".into());
+    }
+    Ok(format!("com.corbetq.dockpilot.profile.v1.{id}"))
+}
+
+fn available(env: &mut Env<'_>, context: &JObject<'_>) -> JniResult<bool> {
+    // API 30 introduced the explicit strong authenticator masks for both
+    // KeyGenParameterSpec and BiometricPrompt. Older systems fail closed.
+    if env
+        .get_static_field(
+            jni_str!("android/os/Build$VERSION"),
+            jni_str!("SDK_INT"),
+            jni_sig!("I"),
+        )?
+        .i()?
+        < 30
+    {
+        return Ok(false);
+    }
+    let service = env.new_string("biometric")?;
+    let manager = env
+        .call_method(
+            context,
+            jni_str!("getSystemService"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+            &[JValue::Object(&service)],
+        )?
+        .l()?;
+    Ok(!manager.is_null()
+        && env
+            .call_method(
+                &manager,
+                jni_str!("canAuthenticate"),
+                jni_sig!("(I)I"),
+                &[JValue::Int(STRONG)],
+            )?
+            .i()?
+            == 0)
+}
+
+/// Check once on entry to the login screen. Each operation also checks again.
+pub fn supported() -> bool {
+    on_activity(available).unwrap_or(false)
+}
+
+fn keystore<'a>(env: &mut Env<'a>) -> JniResult<JObject<'a>> {
+    let provider = env.new_string("AndroidKeyStore")?;
+    let store = env
+        .call_static_method(
+            jni_str!("java/security/KeyStore"),
+            jni_str!("getInstance"),
+            jni_sig!("(Ljava/lang/String;)Ljava/security/KeyStore;"),
+            &[JValue::Object(&provider)],
+        )?
+        .l()?;
+    env.call_method(
+        &store,
+        jni_str!("load"),
+        jni_sig!("(Ljava/security/KeyStore$LoadStoreParameter;)V"),
+        &[JValue::Object(&JObject::null())],
+    )?;
+    Ok(store)
+}
+
+/// Deletion is idempotent and available even after enrollment has changed.
+pub fn remove_key(id: &str) -> Result<(), String> {
+    let alias = alias(id)?;
+    JavaVM::singleton()
+        .and_then(|vm| {
+            vm.attach_current_thread(|env| -> JniResult<()> {
+                let store = keystore(env)?;
+                let name = env.new_string(&alias)?;
+                env.call_method(
+                    &store,
+                    jni_str!("deleteEntry"),
+                    jni_sig!("(Ljava/lang/String;)V"),
+                    &[JValue::Object(&name)],
+                )?;
+                Ok(())
+            })
+        })
+        .map_err(|_| "Impossible de supprimer la clé du profil dans Android.".to_owned())
+}
+
+fn generate<'a>(env: &mut Env<'a>, name: &JString<'_>) -> JniResult<JObject<'a>> {
+    let builder = env.new_object(
+        jni_str!("android/security/keystore/KeyGenParameterSpec$Builder"),
+        jni_sig!("(Ljava/lang/String;I)V"),
+        &[JValue::Object(name), JValue::Int(3)],
+    )?; // ENCRYPT | DECRYPT
+    env.call_method(
+        &builder,
+        jni_str!("setKeySize"),
+        jni_sig!("(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;"),
+        &[JValue::Int(256)],
+    )?;
+    for (method, param) in [
+        (jni_str!("setBlockModes"), "GCM"),
+        (jni_str!("setEncryptionPaddings"), "NoPadding"),
+    ] {
+        let value = env.new_string(param)?;
+        let values = JObjectArray::<JString>::new(env, 1, &value)?;
+        env.call_method(
+            &builder,
+            method,
+            jni_sig!(
+                "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;"
+            ),
+            &[JValue::Object(&values)],
+        )?;
+    }
+    for method in [
+        jni_str!("setRandomizedEncryptionRequired"),
+        jni_str!("setUserAuthenticationRequired"),
+        jni_str!("setInvalidatedByBiometricEnrollment"),
+    ] {
+        env.call_method(
+            &builder,
+            method,
+            jni_sig!("(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;"),
+            &[JValue::Bool(true)],
+        )?;
+    }
+    // Zero timeout means authentication is required for every use, including writes.
+    env.call_method(
+        &builder,
+        jni_str!("setUserAuthenticationParameters"),
+        jni_sig!("(II)Landroid/security/keystore/KeyGenParameterSpec$Builder;"),
+        &[JValue::Int(0), JValue::Int(AUTH_STRONG)],
+    )?;
+    let spec = env
+        .call_method(
+            &builder,
+            jni_str!("build"),
+            jni_sig!("()Landroid/security/keystore/KeyGenParameterSpec;"),
+            &[],
+        )?
+        .l()?;
+    let aes = env.new_string("AES")?;
+    let provider = env.new_string("AndroidKeyStore")?;
+    let generator = env
+        .call_static_method(
+            jni_str!("javax/crypto/KeyGenerator"),
+            jni_str!("getInstance"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;"),
+            &[JValue::Object(&aes), JValue::Object(&provider)],
+        )?
+        .l()?;
+    env.call_method(
+        &generator,
+        jni_str!("init"),
+        jni_sig!("(Ljava/security/spec/AlgorithmParameterSpec;)V"),
+        &[JValue::Object(&spec)],
+    )?;
+    env.call_method(
+        &generator,
+        jni_str!("generateKey"),
+        jni_sig!("()Ljavax/crypto/SecretKey;"),
+        &[],
+    )?
+    .l()
+}
+
+fn prepare(
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+    name: &str,
+    nonce: Option<&[u8]>,
+    created: &mut bool,
+) -> JniResult<Option<Prompt>> {
+    let store = keystore(env)?;
+    let name = env.new_string(name)?;
+    let present = env
+        .call_method(
+            &store,
+            jni_str!("containsAlias"),
+            jni_sig!("(Ljava/lang/String;)Z"),
+            &[JValue::Object(&name)],
+        )?
+        .z()?;
+    // Never replace an existing key on save or create a missing key on read.
+    if present != nonce.is_some() {
+        return Ok(None);
+    }
+    let transform = env.new_string("AES/GCM/NoPadding")?;
+    let cipher = env
+        .call_static_method(
+            jni_str!("javax/crypto/Cipher"),
+            jni_str!("getInstance"),
+            jni_sig!("(Ljava/lang/String;)Ljavax/crypto/Cipher;"),
+            &[JValue::Object(&transform)],
+        )?
+        .l()?;
+    if let Some(nonce) = nonce {
+        let key = env
+            .call_method(
+                &store,
+                jni_str!("getKey"),
+                jni_sig!("(Ljava/lang/String;[C)Ljava/security/Key;"),
+                &[JValue::Object(&name), JValue::Object(&JObject::null())],
+            )?
+            .l()?;
+        if key.is_null() {
+            return Ok(None);
+        }
+        let iv = env.byte_array_from_slice(nonce)?;
+        let params = env.new_object(
+            jni_str!("javax/crypto/spec/GCMParameterSpec"),
+            jni_sig!("(I[B)V"),
+            &[JValue::Int((TAG * 8) as i32), JValue::Object(&iv)],
+        )?;
+        env.call_method(
+            &cipher,
+            jni_str!("init"),
+            jni_sig!("(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V"),
+            &[
+                JValue::Int(2),
+                JValue::Object(&key),
+                JValue::Object(&params),
+            ],
+        )?;
+    } else {
+        let key = generate(env, &name)?;
+        *created = true;
+        // Keystore generates the IV. Never accept caller-selected encryption IVs.
+        env.call_method(
+            &cipher,
+            jni_str!("init"),
+            jni_sig!("(ILjava/security/Key;)V"),
+            &[JValue::Int(1), JValue::Object(&key)],
+        )?;
+    }
+    // NativeActivity's Rust thread is attached outside a Java call. Its default
+    // loader cannot locate application DEX classes, so use the Activity loader.
+    let loader = env
+        .call_method(
+            context,
+            jni_str!("getClassLoader"),
+            jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("com.corbetq.dockpilot.BiometricCallback")?;
+    let class = env
+        .call_method(
+            &loader,
+            jni_str!("loadClass"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    let class = env.cast_local::<JClass>(class)?;
+    let callback = env.new_object(&class, jni_sig!("()V"), &[])?;
+    let signal = env.new_object(
+        jni_str!("android/os/CancellationSignal"),
+        jni_sig!("()V"),
+        &[],
+    )?;
+    Ok(Some(Prompt {
+        callback: env.new_global_ref(&callback)?,
+        signal: env.new_global_ref(&signal)?,
+        cipher: env.new_global_ref(&cipher)?,
+    }))
+}
+
+fn show(env: &mut Env<'_>, ctx: &JObject<'_>, prompt: &Prompt, encrypting: bool) -> JniResult<()> {
+    let executor = env
+        .call_method(
+            ctx,
+            jni_str!("getMainExecutor"),
+            jni_sig!("()Ljava/util/concurrent/Executor;"),
+            &[],
+        )?
+        .l()?;
+    let builder = env.new_object(
+        jni_str!("android/hardware/biometrics/BiometricPrompt$Builder"),
+        jni_sig!("(Landroid/content/Context;)V"),
+        &[JValue::Object(ctx)],
+    )?;
+    let title = env.new_string(if encrypting {
+        "Protéger le profil SSH"
+    } else {
+        "Déverrouiller le profil SSH"
+    })?;
+    env.call_method(
+        &builder,
+        jni_str!("setTitle"),
+        jni_sig!("(Ljava/lang/CharSequence;)Landroid/hardware/biometrics/BiometricPrompt$Builder;"),
+        &[JValue::Object(&title)],
+    )?;
+    env.call_method(
+        &builder,
+        jni_str!("setAllowedAuthenticators"),
+        jni_sig!("(I)Landroid/hardware/biometrics/BiometricPrompt$Builder;"),
+        &[JValue::Int(STRONG)],
+    )?;
+    let cancel = env.new_string("Annuler")?;
+    env.call_method(
+        &builder,
+        jni_str!("setNegativeButton"),
+        jni_sig!("(Ljava/lang/CharSequence;Ljava/util/concurrent/Executor;Landroid/content/DialogInterface$OnClickListener;)Landroid/hardware/biometrics/BiometricPrompt$Builder;"),
+        &[
+            JValue::Object(&cancel),
+            JValue::Object(&executor),
+            JValue::Object(&prompt.callback),
+        ],
+    )?;
+    let dialog = env
+        .call_method(
+            &builder,
+            jni_str!("build"),
+            jni_sig!("()Landroid/hardware/biometrics/BiometricPrompt;"),
+            &[],
+        )?
+        .l()?;
+    let crypto = env.new_object(
+        jni_str!("android/hardware/biometrics/BiometricPrompt$CryptoObject"),
+        jni_sig!("(Ljavax/crypto/Cipher;)V"),
+        &[JValue::Object(&prompt.cipher)],
+    )?;
+    env.call_method(
+        &dialog,
+        jni_str!("authenticate"),
+        jni_sig!("(Landroid/hardware/biometrics/BiometricPrompt$CryptoObject;Landroid/os/CancellationSignal;Ljava/util/concurrent/Executor;Landroid/hardware/biometrics/BiometricPrompt$AuthenticationCallback;)V"),
+        &[
+            JValue::Object(&crypto),
+            JValue::Object(&prompt.signal),
+            JValue::Object(&executor),
+            JValue::Object(&prompt.callback),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn encrypt(id: &str, plaintext: Vec<u8>) -> Result<(), String> {
+    let input = Zeroizing::new(plaintext);
+    if input.is_empty() || input.len() > MAX_PROFILE {
+        return Err("Taille du profil incorrecte.".into());
+    }
+    begin(id, input, None)
+}
+
+pub fn decrypt(id: &str, blob: &[u8]) -> Result<(), String> {
+    let body = blob.strip_prefix(FORMAT).ok_or(OPEN_ERROR)?;
+    if !(NONCE + TAG + 1..=NONCE + TAG + MAX_PROFILE).contains(&body.len()) {
+        return Err(OPEN_ERROR.into());
+    }
+    let (nonce, input) = body.split_at(NONCE);
+    begin(id, Zeroizing::new(input.to_vec()), Some(nonce))
+}
+
+fn begin(id: &str, input: Zeroizing<Vec<u8>>, nonce: Option<&[u8]>) -> Result<(), String> {
+    let name = alias(id)?;
+    let mut slot = request();
+    if slot.is_some() {
+        return Err("Une vérification biométrique est déjà en cours.".into());
+    }
+    let app = ACTIVITY.with_borrow(Clone::clone).ok_or(UNAVAILABLE)?;
+    let encrypting = nonce.is_none();
+    let mut created = false;
+    let mut error = UNAVAILABLE;
+    let prepared = with_activity(&app, |env, ctx| {
+        if !available(env, ctx)? {
+            return Ok(None);
+        }
+        error = if encrypting { SAVE_ERROR } else { KEY_ERROR };
+        prepare(env, ctx, &name, nonce, &mut created)
+    })
+    .flatten();
+    let Some(prompt) = prepared else {
+        if created {
+            let _ = remove_key(id);
+        }
+        return Err(error.into());
+    };
+    let prompt = Arc::new(prompt);
+    *slot = Some(Request {
+        prompt: prompt.clone(),
+        id: id.to_owned(),
+        input,
+        encrypting,
+        started: Instant::now(),
+        approval: None,
+    });
+    drop(slot);
+    let activity = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        if !request()
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.prompt, &prompt))
+        {
+            return;
+        }
+        if with_activity(&activity, |env, ctx| show(env, ctx, &prompt, encrypting)).is_none()
+            && let Some(job) = request().as_mut()
+            && Arc::ptr_eq(&job.prompt, &prompt)
+        {
+            job.reject(UNAVAILABLE);
+        }
+    }));
+    Ok(())
+}
+
+impl Request {
+    fn reject(&mut self, error: &'static str) {
+        self.input.zeroize();
+        self.approval = Some(Err(error));
+    }
+
+    fn abort(&mut self) {
+        self.input.zeroize();
+        let _ = JavaVM::singleton().and_then(|vm| {
+            vm.attach_current_thread(|env| -> JniResult<()> {
+                env.call_method(
+                    &self.prompt.signal,
+                    jni_str!("cancel"),
+                    jni_sig!("()V"),
+                    &[],
+                )?;
+                Ok(())
+            })
+        });
+        if self.encrypting {
+            let _ = remove_key(&self.id);
+        }
+    }
+}
+
+pub fn cancel() {
+    // Release the lock before cancellation can dispatch a terminal callback.
+    let old = request().take();
+    if let Some(mut job) = old {
+        job.abort();
+    }
+}
+
+/// Consume an approved operation once, off the Java main thread. The caller
+/// takes ownership of the plaintext on successful decryption and must erase it.
+pub fn poll() -> Option<Result<Vec<u8>, String>> {
+    let mut slot = request();
+    let job = slot.as_mut()?;
+    let approval = if job.started.elapsed() >= MAX_WAIT {
+        Err(TIMEOUT)
+    } else {
+        job.approval.take()?
+    };
+    let mut job = slot.take()?;
+    drop(slot);
+    let output = approval.and_then(|_| {
+        JavaVM::singleton()
+            .and_then(|vm| vm.attach_current_thread(|env| finish(env, &job)))
+            .ok()
+            .flatten()
+            .ok_or(if job.encrypting {
+                SAVE_ERROR
+            } else {
+                OPEN_ERROR
+            })
+    });
+    if output.is_err() {
+        job.abort();
+    }
+    Some(output.map_err(String::from))
+}
+
+fn wipe(env: &mut Env<'_>, bytes: &JObject<'_>) -> JniResult<()> {
+    if env.exception_check() {
+        env.exception_clear();
+    }
+    env.call_static_method(
+        jni_str!("java/util/Arrays"),
+        jni_str!("fill"),
+        jni_sig!("([BB)V"),
+        &[JValue::Object(bytes), JValue::Byte(0)],
+    )?;
+    Ok(())
+}
+
+fn finish(env: &mut Env<'_>, job: &Request) -> JniResult<Option<Vec<u8>>> {
+    let cipher = &job.prompt.cipher;
+    let iv = env
+        .call_method(cipher, jni_str!("getIV"), jni_sig!("()[B"), &[])?
+        .l()?;
+    let iv = env.convert_byte_array(env.cast_local::<JByteArray>(iv)?)?;
+    if iv.len() != NONCE {
+        return Ok(None);
+    }
+    let aad = env.byte_array_from_slice(format!("DockPilot/profile/v1/{}", job.id).as_bytes())?;
+    env.call_method(
+        cipher,
+        jni_str!("updateAAD"),
+        jni_sig!("([B)V"),
+        &[JValue::Object(&aad)],
+    )?;
+    let input = env.byte_array_from_slice(&job.input)?;
+    let result = env.call_method(
+        cipher,
+        jni_str!("doFinal"),
+        jni_sig!("([B)[B"),
+        &[JValue::Object(&input)],
+    );
+    if job.encrypting {
+        wipe(env, &input)?;
+    }
+    let result = env.cast_local::<JByteArray>(result?.l()?)?;
+    if !job.encrypting {
+        // Keep the Rust copy guarded until the temporary Java plaintext has
+        // been cleared, including when a JNI operation fails.
+        let output = env.convert_byte_array(&result).map(Zeroizing::new);
+        wipe(env, &result)?;
+        let mut output = output?;
+        if output.len() + TAG != job.input.len() {
+            return Ok(None);
+        }
+        return Ok(Some(std::mem::take(&mut *output)));
+    }
+    let output = env.convert_byte_array(result)?;
+    if output.len() != job.input.len() + TAG {
+        return Ok(None);
+    }
+    Ok(Some([FORMAT, &iv, &output].concat()))
+}
+
+fn check_result(env: &mut Env<'_>, result: &JObject<'_>, prompt: &Prompt) -> JniResult<bool> {
+    let kind = env
+        .call_method(
+            result,
+            jni_str!("getAuthenticationType"),
+            jni_sig!("()I"),
+            &[],
+        )?
+        .i()?;
+    if kind != 2 {
+        // AUTHENTICATION_RESULT_TYPE_BIOMETRIC
+        return Ok(false);
+    }
+    let crypto = env
+        .call_method(
+            result,
+            jni_str!("getCryptoObject"),
+            jni_sig!("()Landroid/hardware/biometrics/BiometricPrompt$CryptoObject;"),
+            &[],
+        )?
+        .l()?;
+    if crypto.is_null() {
+        return Ok(false);
+    }
+    let cipher = env
+        .call_method(
+            &crypto,
+            jni_str!("getCipher"),
+            jni_sig!("()Ljavax/crypto/Cipher;"),
+            &[],
+        )?
+        .l()?;
+    env.is_same_object(&cipher, &prompt.cipher)
+}
+
+fn terminal(
+    mut raw: EnvUnowned<'_>,
+    callback: JObject<'_>,
+    outcome: Result<JObject<'_>, &'static str>,
+) {
+    raw.with_env(|env| -> JniResult<()> {
+        let mut slot = request();
+        if let Some(job) = slot.as_mut()
+            && job.approval.is_none()
+            && env.is_same_object(&callback, &job.prompt.callback)?
+        {
+            match outcome {
+                Err(message) => job.reject(message),
+                Ok(result) => {
+                    if check_result(env, &result, &job.prompt).unwrap_or(false) {
+                        job.approval = Some(Ok(()));
+                    } else {
+                        env.exception_clear();
+                        job.reject(UNAVAILABLE);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_corbetq_dockpilot_BiometricCallback_onAuthenticationSucceeded<
+    'a,
+>(
+    raw: EnvUnowned<'a>,
+    callback: JObject<'a>,
+    result: JObject<'a>,
+) {
+    terminal(raw, callback, Ok(result));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_corbetq_dockpilot_BiometricCallback_onAuthenticationError<'a>(
+    raw: EnvUnowned<'a>,
+    callback: JObject<'a>,
+    code: i32,
+    _detail: JObject<'a>,
+) {
+    let message = match code {
+        5 | 10 | 13 => CANCELLED,
+        3 => TIMEOUT,
+        7 | 9 => "Biométrie verrouillée. Déverrouillez votre appareil et réessayez plus tard.",
+        _ => UNAVAILABLE,
+    };
+    terminal(raw, callback, Err(message));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_corbetq_dockpilot_BiometricCallback_onClick<'a>(
+    raw: EnvUnowned<'a>,
+    callback: JObject<'a>,
+    _dialog: JObject<'a>,
+    _button: i32,
+) {
+    terminal(raw, callback, Err(CANCELLED));
+}

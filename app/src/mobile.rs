@@ -132,10 +132,10 @@ impl Pilot {
                 );
                 let height = if compact { 54. } else { 64. };
                 let foot = box_at(screen, 0., screen.height() - height, screen.width(), height);
-                self.mobile_bars(ui, t, head, foot);
                 if foot.top() - head.bottom() < 12. {
                     return;
                 }
+                self.mobile_bars(ui, t, head, foot);
                 let inset = if screen.width() < 360. { 11. } else { 15. };
                 let width = (screen.width() - inset * 2.).min(680.);
                 let area = rect(
@@ -1282,11 +1282,13 @@ impl Pilot {
 
     fn mobile_settings(&mut self, ui: &mut Ui, t: Theme) -> bool {
         #[cfg(target_os = "android")]
-        self.notification_settings(ui, t);
+        if self.demo() {
+            self.notification_settings(ui, t);
+        }
         let mut logout = false;
         let demo = self.demo();
-        let inv = &self.state.inv;
         card(ui, t, |ui| {
+            let inv = &self.state.inv;
             heading(
                 ui,
                 if demo {
@@ -1332,6 +1334,7 @@ impl Pilot {
                     right(ui, r.right_center(), value, 13., t.text, true)
                 }
             }
+            self.account_settings(ui);
             logout = action(
                 ui,
                 if demo {
@@ -1342,6 +1345,11 @@ impl Pilot {
                 None,
             );
         });
+        self.ssh_root_settings(ui, t);
+        #[cfg(target_os = "android")]
+        if !self.demo() {
+            self.notification_settings(ui, t);
+        }
         card(ui, t, |ui| {
             heading(ui, "Suivi continu");
             ui.label("Une mesure par minute pendant 7 jours, puis une moyenne par heure jusqu’à 30 jours. La collecte continue lorsque l’application est fermée.");

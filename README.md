@@ -1,6 +1,6 @@
-# DockPilot 2.2 pour Windows et Android ARM64
+# DockPilot 2.3 pour Windows et Android ARM64
 
-DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Explorer la démo** permet de découvrir les commandes sans serveur.
+DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Démo** sur Android ou **Explorer la démo** sur PC permet de découvrir les commandes sans serveur.
 
 | Appareil | Fichier à installer | Prérequis |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Transférez l’APK vérifié sur l’appareil et ouvrez-le. Si Android le deman
 
 Après la première installation signée avec la clé permanente, installez les APK suivants par-dessus la version existante. Le même identifiant `com.corbetq.dockpilot`, le même certificat de signature et un `versionCode` croissant permettent de conserver le stockage de l’application.
 
-**Cas particulier de la v2.1.0** — L’APK publié avec cette version utilise une clé éphémère supprimée après compilation. Une nouvelle clé ne peut pas autoriser sa mise à jour sur place. Gardez cette installation jusqu’à la disponibilité du premier APK signé de manière permanente. Si vous n’avez pas installé la v2.1.0, attendez ce nouvel APK.
+**Cas particulier de la v2.1.0** — L’APK publié avec cette version utilise une clé éphémère supprimée après compilation. Une nouvelle clé ne peut pas autoriser sa mise à jour sur place. La version 2.2.0 est la première à utiliser la clé permanente.
 
 Avant la transition depuis la v2.1.0, notez l’adresse IP, le port et le compte SSH. Conservez vos identifiants séparément. Copiez les fichiers et journaux exportés hors du dossier de DockPilot, généralement `Android/data/com.corbetq.dockpilot/files/Download/`. Si Android en interdit l’accès, récupérez les originaux sur le serveur avant toute désinstallation. Vérifiez vos copies. **Désinstaller efface les données locales**, notamment le profil, le thème, les empreintes des serveurs et les exports. La sauvegarde automatique Android est désactivée. Les conteneurs, les projets et l’historique du collecteur restent sur le serveur. Lors de la reconnexion, vérifiez de nouveau l’empreinte SSH du serveur.
 
@@ -90,18 +90,39 @@ Docker reste sur le serveur. Seul le port SSH est nécessaire à l’administrat
 
 ### Utiliser un compte standard puis passer root
 
-Si le serveur interdit la connexion SSH directe de root, saisissez l’identifiant SSH du **compte standard**. À droite d’**Identifiant**, ouvrez **Accès direct** et choisissez une méthode autorisée par le serveur. Le mode choisi reste valable pour cette session.
+Pour modifier la connexion en cours, ouvrez **Paramètres → Connexion SSH → Changer de compte SSH**. La session en cours se ferme après confirmation.
+
+Sur l’écran de connexion, choisissez **Standard puis root**. Saisissez l’IP, l’identifiant du compte standard et son mot de passe ou sa clé SSH. Le compte cible est toujours `root`. Sur Android, le champ **Mot de passe root** apparaît directement dans le formulaire. Sur PC, saisissez-le dans la fenêtre suivante. Pour remplacer `su` par `sudo`, appuyez sur **Root via su**. DockPilot mémorise le dernier mode utilisé avec le profil.
 
 | Choix | Identifiant et secret |
 | --- | --- |
 | Garder les droits du compte SSH | Le compte gère déjà Docker, ou vous vous connectez directement en tant que root. |
 | Passer root avec sudo | Par défaut, DockPilot réutilise le mot de passe du compte SSH. Cochez **Mot de passe sudo distinct** si nécessaire. Avec une clé SSH, le mot de passe sudo est toujours demandé séparément. |
 | sudo sans mot de passe | Le compte dispose déjà des autorisations nécessaires avec `sudo -n`. |
-| Passer root avec su - root | Fournissez le mot de passe root dans le second formulaire. |
+| Passer root avec su - root | Indiquez le mot de passe du compte root séparément. |
 
 Après vérification de l’empreinte et authentification SSH, DockPilot demande les droits root avant d’installer son auxiliaire. L’élévation est répétée sur chaque canal de la même connexion. Le mot de passe d’élévation reste en mémoire pendant la session. En cas de refus, l’application cesse les tentatives automatiques. Corrigez la méthode ou les droits avant de vous reconnecter.
 
-Cette option suppose un compte de confiance déjà autorisé à ouvrir un shell root, un répertoire `/root` sûr permettant l’exécution, et `/usr/bin/sudo` ou `/bin/su` selon le choix. Le mode `su` utilise un pseudo-terminal SSH. Les invites interactives supplémentaires comme un second facteur ne sont pas prises en charge pour cette étape. DockPilot ne change ni la configuration de SSH ni les droits du compte.
+Cette option suppose un compte de confiance déjà autorisé à ouvrir un shell root, un répertoire `/root` sûr permettant l’exécution, et `/usr/bin/sudo` ou `/bin/su` selon le choix. Le mode `su` utilise un pseudo-terminal SSH. Les invites interactives supplémentaires comme un second facteur ne sont pas prises en charge pour cette étape. Ce mode de connexion ne modifie aucun réglage SSH sur le serveur.
+
+### Déverrouiller la connexion avec l’empreinte sur Android
+
+1. Sur Android 11 ou plus récent, configurez une empreinte ou une autre biométrie forte dans les réglages du téléphone. Dans DockPilot, cochez **Mémoriser avec mon empreinte**, puis connectez-vous.
+2. Après vérification du serveur, de l’authentification et de l’accès Docker, confirmez dans la fenêtre biométrique d’Android. La connexion enregistrée comprend les identifiants SSH, la clé privée et sa phrase secrète éventuelles, la méthode d’élévation et son mot de passe si nécessaire.
+3. Aux prochaines ouvertures, validez la biométrie. Si la session SSH est encore active, elle reprend. Si l’application a été fermée, DockPilot ouvre une nouvelle connexion et exige la même empreinte SSH. **Se déconnecter** termine la session. Le bouton **Se connecter par empreinte** permet de se reconnecter.
+
+Le téléphone chiffre un seul profil en AES-256-GCM. La clé non exportable reste dans Android Keystore et chaque usage nécessite une validation biométrique forte. Android peut proposer un autre capteur fort, comme la reconnaissance faciale de classe 3. DockPilot ne reçoit aucune donnée biométrique. Sur les appareils incompatibles, la connexion manuelle reste disponible. L’ajout d’une empreinte ou la réinitialisation du verrouillage peut invalider la clé. Reconnectez-vous manuellement et cochez **Remplacer la connexion enregistrée** pour enregistrer un nouveau profil. **Oublier cette connexion** supprime le profil chiffré et sa clé, en conservant les empreintes des serveurs déjà approuvées.
+
+### Autoriser l’accès direct de root sur le serveur
+
+La connexion standard suivie de `su` ou `sudo` suffit pour gérer Docker. Autoriser root directement augmente l’exposition du serveur. Réservez ce réglage à une adresse IP stable et de confiance. Tout appareil partageant cette IP, notamment derrière une passerelle, pourra tenter une connexion. La règle persiste si l’adresse est réattribuée.
+
+1. Connectez-vous en mode **Standard puis root**. Conservez un accès de secours au serveur.
+2. Allez dans **Paramètres → Accès SSH de root → Vérifier l’accès root**. Vérifiez l’adresse source vue par le serveur et les méthodes permises.
+3. Si l’option est disponible, choisissez **Autoriser la connexion root** ou **Autoriser root par clé SSH**, saisissez `root` et confirmez. Testez la connexion dans une autre session avant de fermer la première.
+4. Pour annuler, reconnectez-vous avec le compte standard, puis choisissez **Rétablir la règle précédente** dans le même panneau.
+
+DockPilot requiert OpenSSH géré par systemd, une configuration standard incluant `/etc/ssh/sshd_config.d/*.conf` et une adresse cliente identifiable. Seul le fichier `99-dockpilot-root.conf` géré par DockPilot est ajouté ou retiré. La règle vise root et l’IP de la session (/32 ou /128). Le mot de passe doit déjà être permis par la politique SSH et valide pour root. DockPilot ne crée aucune clé et ne déverrouille aucun compte. Il vérifie la configuration avec `sshd -t` et `sshd -T`, recharge le service et tente de restaurer la configuration précédente en cas d’erreur. Les configurations ambiguës ou personnalisées peuvent nécessiter une intervention manuelle.
 
 ### Vérifier l’identité du serveur
 
@@ -113,7 +134,7 @@ Cette option suppose un compte de confiance déjà autorisé à ouvrir un shell 
 ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Le secret SSH est demandé à chaque nouvelle connexion. DockPilot ne sauvegarde ni mot de passe, ni phrase secrète, ni copie de la clé privée.
+Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Sauf activation explicite de la connexion biométrique sur Android, les secrets ne sont conservés que pour la session.
 
 À la connexion, DockPilot détecte l’architecture du serveur et transfère `agents/dockpilot-agent-x86_64` ou `agents/dockpilot-agent-aarch64` par SSH dans un répertoire privé `$HOME/.dockpilot-*` ou `/root/.dockpilot-*` après élévation. Il y lance l’auxiliaire pour chaque demande. Le nettoyage est prévu à la fermeture de la session ou lorsque le serveur SSH détecte la coupure. Le suivi continu dispose de sa propre installation facultative.
 
@@ -187,7 +208,7 @@ Sous Windows, fermez l’ancienne application et extrayez la nouvelle version da
 | Emplacement | Données existantes |
 | --- | --- |
 | `%APPDATA%\DockPilot\servers.json` sous Windows | Dernier serveur, port, utilisateur et empreintes SSH approuvées. Le format de la version 1 est repris |
-| Stockage interne de DockPilot sous Android | Profil de connexion et empreintes SSH propres à l’appareil |
+| Stockage interne de DockPilot sous Android | Profil de connexion, empreintes SSH et, sur demande, identifiants chiffrés dans `ssh-v1.bin` |
 | `/opt/dockpilot/projects/<projet>/compose.yaml` | Projets créés avec DockPilot. Les projets détectés ailleurs continuent à utiliser leurs propres fichiers vérifiés |
 | `/opt/dockpilot/state/<projet>/` | Métadonnées dans `project.json` et dernière configuration sauvegardée dans `previous.json` lorsqu’elle existe. Protégez ce dossier, qui peut contenir des secrets |
 | `/var/lib/dockpilot-monitor/history.sqlite` | Base historique compatible avec le collecteur précédent |
@@ -280,7 +301,7 @@ signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
 ### Publication et signature avec GitHub Actions
 
-Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 14 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, une fois la signature Android configurée, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
+Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 15 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, une fois la signature Android configurée, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
 
 Utilisez de préférence un tag de version sémantique comme `v2.2.0`. L’exécutable Windows et l’APK reprennent alors automatiquement ce numéro. Pour les compilations hors tag, la version provient du `Cargo.toml` du dépôt. Poussez les tags un à un depuis le commit à distribuer. Un tag existant et sa publication ne doivent pas être réutilisés pour remplacer des fichiers.
 

@@ -1,13 +1,15 @@
 //! NativeActivity entrypoint. Linux helpers are read directly from the signed APK.
 //! Only the UI thread retains an Activity reference, for the duration of android_main.
-use android_activity::{AndroidApp, ndk::asset::AssetManager};
-use eframe::egui;
+use android_activity::{AndroidApp, WindowManagerFlags, ndk::asset::AssetManager};
 use jni::{
     JValue, JavaVM, jni_sig, jni_str,
     objects::{JObject, JString},
 };
 use std::{cell::RefCell, io::Read, path::PathBuf, sync::OnceLock};
 
+mod insets;
+pub(crate) use insets::fit_screen;
+pub mod biometric;
 mod notifications;
 pub use notifications::{
     monitoring_active, notifications_enabled, notify, open_notification_settings,
@@ -74,27 +76,19 @@ pub fn download_path(name: &str) -> Option<PathBuf> {
         .find(|p| !p.exists())
 }
 
-// NativeActivity reports the portion of the surface not covered by system UI or IME.
-pub fn fit_screen(ctx: &egui::Context, input: &mut egui::RawInput) {
-    if let (Some(screen), Some(r)) = (
-        input.screen_rect,
-        ACTIVITY.with_borrow(|a| a.as_ref().map(AndroidApp::content_rect)),
-    ) {
-        let scale = ctx.pixels_per_point();
-        let bounds = egui::Rect::from_min_max(
-            egui::pos2(r.left as f32, r.top as f32) / scale,
-            egui::pos2(r.right as f32, r.bottom as f32) / scale,
-        )
-        .intersect(screen);
-        if bounds.width() > 200. && bounds.height() > 120. {
-            input.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
-                left: bounds.left() - screen.left(),
-                top: bounds.top() - screen.top(),
-                right: screen.right() - bounds.right(),
-                bottom: screen.bottom() - bounds.bottom(),
-            }));
+/// Prevent capture of protected screens, including their recent-apps preview.
+pub fn secure_window(active: bool) {
+    ACTIVITY.with_borrow(|activity| {
+        if let Some(app) = activity {
+            let secure = WindowManagerFlags::SECURE;
+            let empty = WindowManagerFlags::empty();
+            if active {
+                app.set_window_flags(secure, empty);
+            } else {
+                app.set_window_flags(empty, secure);
+            }
         }
-    }
+    });
 }
 
 fn on_activity<T>(

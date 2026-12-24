@@ -32,6 +32,7 @@ use tokio::{
     task::{self, JoinHandle},
     time::timeout,
 };
+use zeroize::Zeroizing;
 
 #[cfg(not(target_os = "android"))]
 use std::env;
@@ -46,6 +47,12 @@ struct Profile {
     host: IpAddr,
     port: u16,
     user: String,
+    #[serde(default)]
+    access: super::access::Mode,
+    #[serde(default)]
+    by_key: bool,
+    #[serde(default)]
+    separate_password: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -151,6 +158,12 @@ async fn login(
     verify: impl FnOnce(String) -> bool + Send + 'static,
     path: &Path,
 ) -> Result<Session> {
+    let secret = |p: &mut Value, field: &str| match p.get_mut(field).map(Value::take) {
+        Some(Value::String(value)) => Zeroizing::new(value),
+        _ => Zeroizing::default(),
+    };
+    let password = secret(&mut p, "password");
+    let key_input = secret(&mut p, "keyPath");
     let elevation = Elevation::take(&mut p)?;
     let host: IpAddr = text(&p, "host")?.parse().context("Adresse IP invalide.")?;
     let port = p["port"]
@@ -166,28 +179,27 @@ async fn login(
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
         "Identifiant SSH invalide."
     );
-    let password = p["password"].as_str().unwrap_or_default();
+
     let key = match text(&p, "method")? {
         "password" if !password.is_empty() => None,
         "key" => {
-            let key_input = text(&p, "keyPath")?.to_owned();
-            let phrase = (!password.is_empty()).then(|| password.to_owned());
+            let phrase = (!password.is_empty()).then(|| password.clone());
             let key = task::spawn_blocking(move || {
                 #[cfg(target_os = "android")]
                 {
                     ensure!(key_input.len() <= MIB, "Clé SSH trop volumineuse.");
-                    russh::keys::decode_secret_key(&key_input, phrase.as_deref())
+                    russh::keys::decode_secret_key(&key_input, phrase.as_ref().map(|s| s.as_str()))
                         .map_err(|_| anyhow!("Clé SSH illisible ou phrase secrète incorrecte."))
                 }
                 #[cfg(not(target_os = "android"))]
                 {
-                    let file = PathBuf::from(key_input);
+                    let file = PathBuf::from(key_input.as_str());
                     let info = fs::metadata(&file).context("Clé privée SSH inaccessible.")?;
                     ensure!(
                         info.is_file() && info.len() <= MIB as u64,
                         "Fichier de clé SSH invalide."
                     );
-                    russh::keys::load_secret_key(file, phrase.as_deref())
+                    russh::keys::load_secret_key(file, phrase.as_ref().map(|s| s.as_str()))
                         .map_err(|_| anyhow!("Clé SSH illisible ou phrase secrète incorrecte."))
                 }
             })
@@ -197,8 +209,16 @@ async fn login(
         _ => bail!("Indiquez un mot de passe ou une clé privée SSH."),
     };
     let checked = Arc::new(OnceLock::new());
+    let expected = settings(path)?.trusted.remove(&format!("[{host}]:{port}"));
+    // A biometric reconnect must never fall back to a first-use trust dialog.
+    if let Some(pin) = p.get("pin") {
+        ensure!(
+            pin.is_string() && expected.as_deref() == pin.as_str(),
+            MISMATCH
+        );
+    }
     let handler = HostCheck {
-        expected: settings(path)?.trusted.remove(&format!("[{host}]:{port}")),
+        expected,
         verify: Some(Box::new(verify)),
         checked: checked.clone(),
     };
@@ -229,7 +249,7 @@ async fn login(
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), alg))
                 .await
         } else {
-            session.authenticate_password(user, password).await
+            session.authenticate_password(user, password.as_str()).await
         }
     })
     .await
@@ -245,11 +265,14 @@ async fn login(
             host,
             port,
             user: user.to_owned(),
+            access: serde_json::from_value(p["access"].clone()).unwrap_or_default(),
+            by_key: p["method"] == "key",
+            separate_password: p["separate_password"] == true,
         },
         fingerprint,
     )
     .context("Enregistrement du profil SSH impossible.")?;
-    Ok(Session::new(session, elevation))
+    Ok(Session::new(session, elevation, fingerprint.clone()))
 }
 
 // Ignore stderr: it can contain credentials, environment variables or YAML.
@@ -475,6 +498,11 @@ fn dimensions(p: &Value) -> Result<(u32, u32)> {
 }
 
 impl Remote {
+    #[cfg(any(test, target_os = "android"))]
+    pub fn fingerprint(&self) -> &str {
+        &self.ssh.fingerprint
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.ssh.client.is_closed()
     }
@@ -565,10 +593,11 @@ impl Remote {
             }
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
             | "composeApply" | "history" | "live" | "collector" | "checkUpdates"
-            | "alertSnapshot" | "updateContainer" => {
+            | "alertSnapshot" | "updateContainer" | "sshRootStatus" | "sshRootSet" => {
                 let seconds = match op {
                     "composeApply" | "recreate" => 900,
                     "checkUpdates" => 110,
+                    "sshRootSet" => 150,
                     "updateContainer" => 900,
                     "live" | "alertSnapshot" => 20,
                     _ => 120,

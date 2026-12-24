@@ -22,11 +22,12 @@ export "CARGO_TARGET_${prefix^^}_LINKER=$ndk/${rust}26-clang"
 cargo rustc --release --locked -p dockpilot --target "$rust" --lib --crate-type cdylib \
   -- -C link-arg=-Wl,-z,max-page-size=16384
 mkdir -p "$dir"/{assets/agents,res/drawable-nodpi,res/drawable,lib/"$abi",bridge}
-# Android's manifest service requires an instantiable DEX class. Its lifecycle
-# callbacks are implemented in the same Rust library as NativeActivity.
-bridge="$dir/bridge/MonitorService.class"
+# The Android service and biometric prompt require instantiable DEX classes.
+# Their callbacks are implemented in the same Rust library as NativeActivity.
+bridge="$dir/bridge"
 cargo run --locked -p dockpilot-android-bridge -- "$bridge"
-"$tools/d8" --min-api 26 --lib "$jar" --output "$dir" "$bridge"
+"$tools/d8" --min-api 26 --lib "$jar" --output "$dir" \
+  "$bridge/MonitorService.class" "$bridge/BiometricCallback.class"
 for arch in aarch64 x86_64; do
   cp "$agents/dockpilot-agent-$arch" "$dir/assets/agents/"
 done
@@ -39,6 +40,9 @@ cd "$dir"
 "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep ' T ANativeActivity_onCreate$'
 for method in onStartCommand stopped; do
   "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep " T Java_com_corbetq_dockpilot_MonitorService_${method}$"
+done
+for method in onAuthenticationSucceeded onAuthenticationError onClick; do
+  "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep " T Java_com_corbetq_dockpilot_BiometricCallback_${method}$"
 done
 "$tools/aapt2" compile --dir res -o resources.zip
 "$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml -A assets \

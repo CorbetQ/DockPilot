@@ -1,8 +1,10 @@
-//! Compact connection form. Secret material is kept in memory only.
+//! Compact connection form. The optional Android vault is only populated after a successful login.
 use super::*;
+#[cfg(target_os = "android")]
+use zeroize::Zeroize;
 
 const HELP_NETWORK: &str = "Indiquez l’adresse IP de votre serveur Linux et un compte autorisé à gérer Docker. Privilégiez une clé SSH. Le port Docker n’a pas besoin d’être exposé.";
-const HELP_TRUST: &str = "Vérifiez l’empreinte sur le serveur avant d’accepter la première connexion. Seuls le profil et l’empreinte sont mémorisés.";
+const HELP_TRUST: &str = "Vérifiez l’empreinte sur le serveur avant d’accepter la première connexion. Sélectionnez « Standard puis root » si le serveur refuse une connexion directe de root.";
 
 fn entry(ui: &mut Ui, title: &str, value: &mut String, hint: &str, hidden: bool) -> Response {
     ui.label(RichText::new(title).font(font(13., true)));
@@ -24,6 +26,14 @@ impl Pilot {
     pub(super) fn phone_login(&mut self, ctx: &Context, t: Theme) {
         let mut connect = false;
         let mut demo = false;
+        #[cfg(target_os = "android")]
+        let mut unlock = false;
+        #[cfg(target_os = "android")]
+        let mut forget = false;
+        #[cfg(target_os = "android")]
+        let saved = self.vault.saved();
+        #[cfg(not(target_os = "android"))]
+        let saved = false;
         let form = &mut self.form;
         CentralPanel::default()
             .frame(Frame::new().fill(t.bg))
@@ -51,11 +61,20 @@ impl Pilot {
                         if hit(ui, help, "help").clicked() {
                             form.help = !form.help;
                         }
+                        let test = Rect::from_center_size(top.right_center() - vec2(80., 0.), vec2(65., 44.));
+                        centered(ui, test.center(), "Démo", 14., t.primary, true);
+                        if !form.loading && hit(ui, test, "demo").clicked() {demo = true;}
                         if form.help {
                             ui.label(HELP_NETWORK);
                             ui.label(HELP_TRUST);
                         }
-                        if !small {
+                        #[cfg(target_os = "android")]
+                        if self.vault.saved() && !form.loading {
+                            unlock = mobile::action(ui,"Se connecter par empreinte",Some(BLUE));
+                            forget = ui.link("Oublier cette connexion").clicked();
+                            if !self.vault.error.is_empty() {ui.colored_label(t.primary, &self.vault.error);}
+                        }
+                        if !small && form.access == access::Mode::Direct && !saved {
                             let banner = ui.allocate_space(vec2(w, 123.)).1;
                             ui.painter().rect_filled(
                                 banner,
@@ -80,8 +99,10 @@ impl Pilot {
                             ui.set_width(w - 34.);
                             ui.spacing_mut().item_spacing = vec2(8., 8.);
                             ui.spacing_mut().interact_size.y = 42.;
-                            heading(ui, "Connectez votre serveur");
+                            heading(ui, "Connexion SSH");
                             ui.add_enabled_ui(!form.loading, |ui| {
+                                let access = ui.allocate_space(vec2(ui.available_width(), 46.)).1;
+                                form.access_tabs(ui,t,access);
                                 ui.horizontal_top(|ui| {
                                     let width = ui.available_width() - 83.;
                                     ui.vertical(|ui| {
@@ -99,14 +120,8 @@ impl Pilot {
                                         entry(ui, "Port", &mut form.port, "22", false);
                                     });
                                 });
-                                let top_right = ui.available_rect_before_wrap().right_top();
-                                entry(ui, "Identifiant", &mut form.user, "root", false);
-                                let width = (ui.available_width() - 77.).clamp(112., 155.);
-                                form.access_button(
-                                    ui,
-                                    t,
-                                    rect(top_right - vec2(width, 5.), width, 26.),
-                                );
+                                let direct = form.access == access::Mode::Direct;
+                                entry(ui, if direct {"Identifiant SSH"} else {"Compte standard"}, &mut form.user, if direct {"root"} else {"alex"}, false);
                                 ui.add_space(3.);
                                 let tabs = ui.allocate_space(vec2(ui.available_width(), 46.)).1;
                                 ui.painter()
@@ -133,10 +148,7 @@ impl Pilot {
                                         true,
                                     );
                                     if hit(ui, b, ("method", i)).clicked() && !active {
-                                        form.by_key = i == 1;
-                                        form.password.clear();
-                                        form.key.clear();
-                                        form.show = false;
+                                        form.set_key_auth(i == 1);
                                     }
                                 }
                                 if form.by_key {
@@ -154,6 +166,7 @@ impl Pilot {
                                             .clicked()
                                         {
                                             if let Some(key) = android::paste() {
+                                                form.key.zeroize();
                                                 form.key = key
                                             } else {
                                                 form.error =
@@ -195,9 +208,34 @@ impl Pilot {
                                     if btn(ui, "Coller")
                                         && let Some(password) = android::paste()
                                     {
+                                        form.password.zeroize();
                                         form.password = password;
                                     }
                                 });
+                                if !direct {
+                                    ui.separator();
+                                    let line = ui.allocate_space(vec2(ui.available_width(), 40.)).1;
+                                    label(ui, line.left_center(), "Passage root", 13., t.text, true);
+                                    let right = line.right_center();
+                                    ui.painter().rect_filled(rect(right - vec2(147., 19.),147.,38.),9,t.soft);
+                                    form.access_button(ui,t,rect(right-vec2(151.,21.),146.,42.));
+                                    if form.access == access::Mode::Su {
+                                        ui.small("La connexion SSH se fait d’abord avec le compte standard, puis avec su - root.");
+                                    } else if form.access == access::Mode::Sudo && !form.by_key {
+                                        ui.checkbox(&mut form.separate_password, "Mot de passe sudo distinct");
+                                    }
+                                    if form.needs_prompt() {
+                                        let secret = entry(ui, if form.access == access::Mode::Su {"Mot de passe root"} else {"Mot de passe sudo"}, &mut form.admin_password, "", true);
+                                        connect |= secret.lost_focus() && ctx.input(|i|i.key_pressed(Key::Enter));
+                                        #[cfg(target_os = "android")]
+                                        if btn(ui,"Coller") && let Some(password) = android::paste() {
+                                            form.admin_password.zeroize();
+                                            form.admin_password = password;
+                                        }
+                                    }
+                                }
+                                #[cfg(target_os = "android")]
+                                self.vault.enrollment_ui(ui);
                             });
                             if !form.error.is_empty() {
                                 ui.colored_label(
@@ -221,28 +259,95 @@ impl Pilot {
                                     .clicked();
                             });
                         });
-                        ui.add_enabled_ui(!form.loading, |ui| {
-                            demo = ui
-                                .add_sized(
-                                    [w, 45.],
-                                    Button::new(
-                                        RichText::new("Explorer la démo   ›")
-                                            .color(t.primary)
-                                            .size(14.),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked();
-                        });
                         ui.add_space(16.);
                     });
             });
+        #[cfg(target_os = "android")]
+        if forget {
+            self.ask_forget();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if unlock {
+            self.begin_unlock();
+            return;
+        }
         if demo {
             form.clear_credentials();
             self.state.demo = Some(Default::default());
             ctx.request_repaint();
         } else if connect {
             self.login()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Event;
+
+    #[test]
+    fn touch_both_accounts_without_hitting_system_bars() {
+        for (width, height, tab_y) in [(390., 844., 273.), (320., 640., 140.)] {
+            let ctx = Context::default();
+            let mut app = Pilot::new(&ctx);
+            app.form = Login {
+                user: "root".into(),
+                port: "22".into(),
+                ..Default::default()
+            };
+            let mut time = 0.;
+            let mut frame = |app: &mut Pilot, events| {
+                time += 0.05;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                    safe_area_insets: Some(SafeAreaInsets(epaint::MarginF32 {
+                        top: 31.,
+                        bottom: 24.,
+                        ..Default::default()
+                    })),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.draw(ctx));
+            };
+            for _ in 0..4 {
+                frame(&mut app, vec![]);
+            }
+            let mut tap = |app: &mut Pilot, x, y| {
+                let pos = pos2(x, y);
+                frame(app, vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(
+                        app,
+                        vec![Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::default(),
+                        }],
+                    );
+                }
+                for _ in 0..3 {
+                    frame(app, vec![]);
+                }
+            };
+            tap(&mut app, width * 0.68, tab_y + 31.);
+            assert_eq!(app.form.access, access::Mode::Su);
+            assert!(app.form.user.is_empty());
+            assert!(app.form.needs_prompt());
+            tap(&mut app, width * 0.26, 171.);
+            assert_eq!(app.form.access, access::Mode::Direct);
+            tap(&mut app, width - 96., 61.);
+            assert!(app.demo());
+            tap(&mut app, width - 29., 14.);
+            assert!(app.state.page == Page::Home);
+            tap(&mut app, width * 0.3, height - 9.);
+            assert!(app.state.page == Page::Home);
+            tap(&mut app, width * 0.3, height - 48.);
+            assert!(app.state.page == Page::Containers);
         }
     }
 }

@@ -1,5 +1,6 @@
 mod docker;
 mod monitor;
+mod ssh_root;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::io::{self, Read};
@@ -17,6 +18,7 @@ fn dispatch() -> Result<Value> {
     let op = input["op"].as_str().unwrap_or_default();
     let payload = &input["payload"];
     match op {
+        "sshRootStatus" | "sshRootSet" => ssh_root::handle(op, payload),
         // Keep host alerts available even if Docker is unavailable, and vice versa.
         "alertSnapshot" => Ok(json!({
             "live":monitor::alert_sample(payload).ok(),

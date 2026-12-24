@@ -12,6 +12,9 @@ mod access;
 mod alerts;
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/insets.rs"]
+mod android_insets;
 mod dashboard;
 mod demo;
 mod details;
@@ -21,8 +24,11 @@ mod phone_login;
 mod remote;
 #[cfg(test)]
 mod snapshots;
+mod ssh_root;
 mod terminal;
 mod updates;
+#[cfg(any(test, target_os = "android"))]
+mod vault;
 mod visuals;
 #[cfg(target_os = "android")]
 mod watch;
@@ -76,6 +82,9 @@ impl Login {
             host: s(&p["host"]).into(),
             port: p["port"].as_u64().unwrap_or(22).to_string(),
             user: p["user"].as_str().unwrap_or("root").into(),
+            by_key: p["by_key"] == true,
+            access: serde_json::from_value(p["access"].clone()).unwrap_or_default(),
+            separate_password: p["separate_password"] == true,
             ..Default::default()
         }
     }
@@ -136,6 +145,7 @@ struct Session {
     past: V,
     storage: V,
     collector: V,
+    ssh_root: V,
     polls: HashMap<Op, Instant>,
     pending: HashMap<Op, u64>,
     next: u64,
@@ -163,6 +173,8 @@ struct Pilot {
     rx: mpsc::Receiver<Event>,
     ctx: Context,
     form: Login,
+    #[cfg(target_os = "android")]
+    vault: vault::Vault,
     verify: Option<(String, mpsc::Sender<bool>)>,
     dark: bool,
     state: Session,
@@ -170,7 +182,7 @@ struct Pilot {
 fn mutating(op: Op) -> bool {
     matches!(
         op,
-        "recreate" | "action" | "composeApply" | "collector" | "updateContainer"
+        "recreate" | "action" | "composeApply" | "collector" | "updateContainer" | "sshRootSet"
     )
 }
 fn new_bus() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
@@ -196,6 +208,8 @@ impl Pilot {
             dark,
             verify: None,
             form: Login::load(),
+            #[cfg(target_os = "android")]
+            vault: vault::Vault::new(),
             state: Session {
                 hours: 1,
                 ..Default::default()
@@ -223,6 +237,9 @@ impl Pilot {
         }
     }
     fn login(&mut self) {
+        self.login_pinned(None);
+    }
+    fn login_pinned(&mut self, pin: Option<String>) {
         if self.form.loading {
             return;
         }
@@ -236,20 +253,24 @@ impl Pilot {
             f.focus_admin = true;
             return;
         }
-        let (mode, admin_password) = f.access_parameters();
         #[cfg(target_os = "android")]
+        self.vault.connecting(f, pin.is_some());
+        let (mode, admin_password) = f.access_parameters();
         let key = std::mem::take(&mut f.key);
-        #[cfg(not(target_os = "android"))]
-        let key = f.key.clone();
         let mut p = json!({
             "host": f.host.trim(), "port": f.port.parse::<u16>().unwrap_or_default(),
             "user": f.user.trim(), "method": if f.by_key {"key"} else {"password"},
-            "elevation": mode
+            "elevation": mode, "access":f.access, "separate_password":f.separate_password
         });
+        if let Some(pin) = pin {
+            p["pin"] = V::String(pin);
+        }
         p["keyPath"] = V::String(key);
         p["password"] = V::String(std::mem::take(&mut f.password));
         p["elevationPassword"] = V::String(admin_password);
-        f.show = false;
+        f.clear_credentials();
+        // Clear TextEdit undo stacks as soon as the connection takes ownership.
+        self.ctx.memory_mut(|m| m.data.clear());
         f.loading = true;
         f.error.clear();
         let tx = self.tx.clone();
@@ -272,7 +293,10 @@ impl Pilot {
     }
     fn logout(&mut self, reason: &str) {
         #[cfg(target_os = "android")]
-        self.state.monitor.stop(!reason.is_empty());
+        {
+            self.state.monitor.stop(!reason.is_empty());
+            self.vault.disconnected(!reason.is_empty());
+        }
         if let Some(r) = self.state.remote.take() {
             self.rt.spawn(async move {
                 r.close().await;
@@ -283,6 +307,7 @@ impl Pilot {
             hours: 1,
             ..Default::default()
         };
+        self.form.clear_credentials();
         self.form = Login::load();
         self.form.error = reason.to_owned();
         self.ctx.memory_mut(|m| m.data.clear());
@@ -356,11 +381,24 @@ impl Pilot {
             self.notify("Une opération est déjà en cours.", true);
             return;
         }
+        if op == "changeLogin" {
+            self.logout("");
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if op == "forgetLogin" {
+            self.forget_login();
+            return;
+        }
         if op == "discard" {
             self.state.editor = None;
             return;
         }
         let st = &mut self.state;
+        if op == "sshRootSet" {
+            st.pending.remove("sshRootStatus");
+            st.errors.remove("sshRootStatus");
+        }
         if op == "updateContainer" {
             st.updates.begin_deploy(s(&p["id"]));
         }
@@ -444,6 +482,9 @@ impl Pilot {
             }
             Err(msg) => {
                 st.errors.insert(op, msg.clone());
+                if op == "sshRootSet" || op == "sshRootStatus" {
+                    st.ssh_root = V::Null;
+                }
                 if !matches!(
                     op,
                     "inventory"
@@ -455,6 +496,8 @@ impl Pilot {
                         | "storage"
                         | "config"
                         | "composeRead"
+                        | "sshRootStatus"
+                        | "sshRootSet"
                 ) {
                     self.notify(msg, true)
                 }
@@ -487,6 +530,12 @@ impl Pilot {
             "history" => st.past = v,
             "storage" => st.storage = v,
             "collector" => st.collector = v,
+            "sshRootStatus" | "sshRootSet" => {
+                st.ssh_root = v;
+                if op == "sshRootSet" {
+                    self.notify("Configuration SSH appliquée et vérifiée.", false);
+                }
+            }
             "action" | "recreate" | "composeApply" => {
                 let validate =
                     st.editor.as_ref().is_some_and(|e| e.validating) && op == "composeApply";
@@ -521,10 +570,15 @@ impl Pilot {
                     self.verify = None;
                     match r {
                         Ok(remote) => {
-                            self.form.key.clear();
+                            #[cfg(target_os = "android")]
+                            self.vault.connected(remote.fingerprint());
                             self.attach(remote)
                         }
-                        Err(e) => self.form.error = e,
+                        Err(e) => {
+                            #[cfg(target_os = "android")]
+                            self.vault.disconnected(false);
+                            self.form.error = e;
+                        }
                     }
                 }
                 Event::Verify(fp, tx) => self.verify = Some((fp, tx)),
@@ -696,8 +750,14 @@ impl Pilot {
 }
 impl eframe::App for Pilot {
     #[cfg(target_os = "android")]
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        // Reserve a dark strip for the system's light status and gesture icons.
+        rgb(0x171f31).to_normalized_gamma_f32()
+    }
+    #[cfg(target_os = "android")]
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         android::fit_screen(ctx, input);
+        self.vault.observe_focus(input);
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx)
@@ -707,7 +767,11 @@ impl eframe::App for Pilot {
             let _ = tx.send(false);
         }
         #[cfg(target_os = "android")]
-        self.state.monitor.stop(false);
+        {
+            self.state.monitor.stop(false);
+            self.vault.disconnected(false);
+        }
+        self.form.clear_credentials();
         if let Some(remote) = self.state.remote.take() {
             self.rt.block_on(async {
                 let _ = tokio::time::timeout(Duration::from_secs(2), remote.close()).await;
@@ -719,6 +783,11 @@ impl Pilot {
     fn draw(&mut self, ctx: &Context) {
         self.process();
         let t = Theme::new(self.dark);
+        #[cfg(target_os = "android")]
+        if self.biometric_gate(ctx, t) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         let phone = ctx.content_rect().width() < 900. || ctx.content_rect().height() < 650.;
         if self.demo() || self.state.remote.is_some() {
             self.tick();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the ARM64 package with a disposable test signature via Android 14 ARM translation.
+# Run the ARM64 package with a disposable test signature via Android 15 ARM translation.
 set -euo pipefail
 cd "$(dirname "$0")/../target/android/arm64-v8a"
 tools="$ANDROID_HOME/build-tools/35.0.0"
@@ -8,14 +8,14 @@ if [[ ! -x "$tools_dir/sdkmanager" ]]; then
   tools_dir=$(dirname "$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)")
 fi
 export PATH="$tools_dir:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-image='system-images;android-34;google_apis;x86_64'
+image='system-images;android-35;google_apis;x86_64'
 timeout 160 sdkmanager --install "emulator" "$image" >/dev/null
 export ANDROID_AVD_HOME="$RUNNER_TEMP/dockpilot-avd"
 mkdir -p "$ANDROID_AVD_HOME"
 timeout 30 avdmanager create avd -n DockPilotTest -k "$image" -d pixel_5 -p "$ANDROID_AVD_HOME/DockPilotTest.avd" --force
 avdmanager list avd
 if [[ ! -s "$ANDROID_AVD_HOME/DockPilotTest.ini" && -e "$ANDROID_AVD_HOME/DockPilotTest.avd/config.ini" ]]; then
-  printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-34\n' "$ANDROID_AVD_HOME/DockPilotTest.avd" > "$ANDROID_AVD_HOME/DockPilotTest.ini"
+  printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$ANDROID_AVD_HOME/DockPilotTest.avd" > "$ANDROID_AVD_HOME/DockPilotTest.ini"
 fi
 emulator -list-avds | grep -Fx DockPilotTest
 if [[ ! -w /dev/kvm && "${GITHUB_ACTIONS:-}" == true ]]; then
@@ -67,7 +67,11 @@ adb shell pidof com.corbetq.dockpilot
 # Compare the middle of both frames, excluding system bars and their clock.
 # Android screencap without -p produces raw pixels with a short header.
 adb exec-out screencap > "$RUNNER_TEMP/login.raw"
-adb shell input tap 540 1980
+# First display the account pair, then enter the demo via the fixed header.
+adb shell input tap 725 825
+sleep 2
+adb exec-out screencap -p > standard-root.png
+adb shell input tap 810 158
 sleep 3
 adb exec-out screencap -p > dashboard.png
 adb exec-out screencap > "$RUNNER_TEMP/dashboard.raw"
@@ -83,7 +87,10 @@ adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedAct
 
 # In the offline demo, exercise the native foreground service and the asynchronous
 # notification after leaving the activity. No SSH account or real server is used.
-adb shell input tap 1000 220
+adb shell input tap 880 158
+sleep 1
+adb exec-out screencap -p > dark-dashboard.png
+adb shell input tap 1000 158
 sleep 2
 adb exec-out screencap -p > settings.png
 adb shell input tap 540 535

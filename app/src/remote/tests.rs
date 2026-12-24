@@ -230,6 +230,7 @@ async fn local_ssh_lifecycle() -> Result<()> {
         vec![41; 3 * MIB],
     )?;
     let remote = deploy(session, temp.path()).await?;
+    assert!(remote.fingerprint().starts_with("SHA256:"));
     let emit: Emit = Arc::new(|_| {});
     let (a, b) = tokio::join!(
         remote.call("live", json!({}), emit.clone()),
@@ -240,6 +241,11 @@ async fn local_ssh_lifecycle() -> Result<()> {
     let id = "abcdefabcdef";
     for (op, payload) in [
         ("checkUpdates", json!({"ids":[id]})),
+        ("sshRootStatus", json!({})),
+        (
+            "sshRootSet",
+            json!({"enabled":false,"revision":"test","confirm":"RESTORE"}),
+        ),
         (
             "updateContainer",
             json!({"id":id,"current":"before","target":"after","confirm":id}),
@@ -350,5 +356,41 @@ async fn elevated_openssh_fixture() -> Result<()> {
         !raw.contains(root) && !raw.contains(password),
         "Secret in saved profile"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_credentials_require_both_pins_before_authentication() -> Result<()> {
+    let (mut args, state) = mock_server().await?;
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("servers.json");
+    args["pin"] = json!("SHA256:missing");
+    assert!(
+        login(
+            args.clone(),
+            |_| panic!("unexpected trust prompt"),
+            &profile
+        )
+        .await
+        .is_err()
+    );
+    assert!(!state.password_seen.load(Ordering::SeqCst));
+    let mut ordinary = args.clone();
+    ordinary.as_object_mut().unwrap().remove("pin");
+    let session = login(ordinary, |_| true, &profile).await?;
+    state.password_seen.store(false, Ordering::SeqCst);
+    assert!(
+        login(
+            args.clone(),
+            |_| panic!("unexpected trust prompt"),
+            &profile
+        )
+        .await
+        .is_err()
+    );
+    assert!(!state.password_seen.load(Ordering::SeqCst));
+    args["pin"] = json!(session.fingerprint);
+    login(args, |_| panic!("unexpected trust prompt"), &profile).await?;
+    assert!(state.password_seen.load(Ordering::SeqCst));
     Ok(())
 }
