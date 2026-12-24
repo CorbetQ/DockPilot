@@ -1,0 +1,34 @@
+mod docker;
+mod monitor;
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::io::{self, Read};
+
+fn dispatch() -> Result<Value> {
+    let mut buffer = Vec::new();
+    io::stdin()
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut buffer)?;
+    ensure!(
+        buffer.len() <= 16 * 1024 * 1024,
+        "Requête trop volumineuse."
+    );
+    let input: Value = serde_json::from_slice(&buffer)?;
+    let op = input["op"].as_str().unwrap_or_default();
+    let payload = &input["payload"];
+    match op {
+        "live" | "history" | "collector" => monitor::handle(op, payload),
+        _ => docker::handle(op, payload),
+    }
+}
+fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("collect") {
+        return monitor::collect();
+    }
+    let result = match dispatch() {
+        Ok(value) => json!({"value":value}),
+        Err(e) => json!({"error":e.to_string()}),
+    };
+    serde_json::to_writer(io::stdout().lock(), &result)?;
+    Ok(())
+}
