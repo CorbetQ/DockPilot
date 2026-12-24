@@ -238,6 +238,37 @@ pub(super) fn configure(paths: &Paths, manager: &impl Manager, install: bool) ->
     apply(paths, manager, binary)
 }
 
+struct CollectorLock(File);
+
+impl CollectorLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let dir = File::open(path)?;
+        FileExt::try_lock_exclusive(&dir)
+            .context("Une opération du collecteur est déjà en cours.")?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for CollectorLock {
+    fn drop(&mut self) {
+        // A concurrent fork may keep this open file description alive until exec.
+        // Explicitly release flock on every exit, including rollback and errors.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+#[test]
+fn collector_lock_releases_even_with_an_inherited_descriptor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let held = CollectorLock::acquire(dir.path())?;
+    // dup shares the same open file description as a descriptor inherited by fork.
+    let _inherited = held.0.try_clone()?;
+    assert!(CollectorLock::acquire(dir.path()).is_err());
+    drop(held);
+    let _next = CollectorLock::acquire(dir.path())?;
+    Ok(())
+}
+
 pub(super) fn apply(paths: &Paths, manager: &impl Manager, binary: Option<Vec<u8>>) -> Result<()> {
     let install = binary.is_some();
     if install {
@@ -252,8 +283,7 @@ pub(super) fn apply(paths: &Paths, manager: &impl Manager, binary: Option<Vec<u8
             .context("Historique existant illisible. Installation annulée.")?;
     }
     paths.verify_dir(&paths.code)?;
-    let dir = File::open(&paths.code)?;
-    FileExt::try_lock_exclusive(&dir).context("Une opération du collecteur est déjà en cours.")?;
+    let _lock = CollectorLock::acquire(&paths.code)?;
     let targets = paths.files();
     let before: Vec<_> = targets
         .iter()

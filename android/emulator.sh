@@ -37,7 +37,13 @@ adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
 timeout 60 adb install test.apk
-timeout 45 adb shell am start -W -n com.corbetq.dockpilot/android.app.NativeActivity
+timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
+# A translated ARM64 first launch can outlast the system's am start -W timeout.
+# The splash screen also has a live process, so wait for the real app window.
+timeout 90 bash -c '
+  until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
+    sleep 2
+  done'
 sleep 5
 adb exec-out screencap -p > login.png
 adb shell pidof com.corbetq.dockpilot
