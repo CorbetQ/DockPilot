@@ -174,3 +174,79 @@ fn snapshots() {
     capture("connexion.png", false);
     capture("dashboard.png", true);
 }
+
+/// Exercise the actual egui hit targets, including the overlay on top of the table.
+#[test]
+fn desktop_navigation() {
+    use super::Page;
+    use eframe::egui::{Event, Modifiers, PointerButton};
+    let ctx = Context::default();
+    let mut app = Pilot::new(&ctx);
+    let mut time = 0.;
+    let mut frame = |app: &mut Pilot, events| {
+        time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(WIDTH as f32, HEIGHT as f32),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.draw(ctx));
+    };
+    let mut click = |app: &mut Pilot, x, y| {
+        let pos = pos2(x, y);
+        frame(app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                }],
+            );
+        }
+        for _ in 0..4 {
+            frame(app, vec![]);
+        }
+    };
+    click(&mut app, 568., 520.);
+    assert!(app.form.by_key);
+    click(&mut app, 367., 520.);
+    assert!(!app.form.by_key);
+    click(&mut app, 465., 706.);
+    assert!(app.demo());
+    assert_eq!(super::arr(&app.state.inv["containers"]).len(), 12);
+    click(&mut app, 392., 744.);
+    assert_eq!(app.state.drawer.as_ref().unwrap().tab, 0);
+    click(&mut app, 400., 450.);
+    assert!(app.state.drawer.is_none());
+    click(&mut app, 1258., 744.);
+    assert_eq!(app.state.drawer.as_ref().unwrap().tab, 1);
+    assert!(!app.state.errors.contains_key("logs"));
+    click(&mut app, 400., 450.);
+    assert!(app.state.drawer.is_none());
+    click(&mut app, 1322., 744.);
+    assert_eq!(app.state.confirm.as_ref().unwrap().op, "action");
+    click(&mut app, 300., 100.);
+    assert!(app.state.confirm.is_none());
+    assert_eq!(app.state.inv["containers"][0]["state"], "running");
+    click(&mut app, 1320., 640.);
+    assert!(app.state.page == Page::Containers);
+    for (y, page) in [
+        (429., Page::Performance),
+        (478., Page::Storage),
+        (527., Page::Settings),
+        (329., Page::Projects),
+    ] {
+        click(&mut app, 100., y);
+        assert!(app.state.page == page);
+    }
+    assert!(app.state.errors.is_empty(), "{:?}", app.state.errors);
+    click(&mut app, 1300., 44.);
+    assert!(app.state.editor.is_some());
+}

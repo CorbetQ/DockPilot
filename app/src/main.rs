@@ -98,8 +98,16 @@ struct Confirm {
     changes: String,
     reveal: bool,
 }
+struct TerminalRequest {
+    op: Op,
+    payload: V,
+    seq: u64,
+    generation: u64,
+}
+
 #[derive(Default)]
 struct Session {
+    terminal_tx: Option<tokio::sync::mpsc::UnboundedSender<TerminalRequest>>,
     remote: Option<Arc<remote::Remote>>,
     demo: Option<demo::Demo>,
     page: Page,
@@ -259,6 +267,42 @@ impl Pilot {
             reveal: false,
         })
     }
+    // PTY writes, resizes and close/open pairs must reach SSH in UI order.
+    // The other SSH channels (monitoring, files, Compose) stay independent.
+    fn attach(&mut self, remote: Arc<remote::Remote>) {
+        let (terminal_tx, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TerminalRequest>();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.state.remote = Some(remote.clone());
+        self.state.terminal_tx = Some(terminal_tx);
+        self.rt.spawn(async move {
+            while let Some(TerminalRequest {
+                op,
+                payload,
+                seq,
+                generation,
+            }) = receiver.recv().await
+            {
+                if receiver.is_closed() {
+                    break;
+                }
+                let out = tx.clone();
+                let repaint = ctx.clone();
+                let emit = Arc::new(move |bytes| {
+                    let _ = out.send(Event::Output(generation, bytes));
+                    repaint.request_repaint();
+                });
+                let result = remote
+                    .call(op, payload, emit)
+                    .await
+                    .map_err(|e| e.to_string());
+                if tx.send(Event::Reply(op, seq, result)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+    }
     fn call(&mut self, op: Op, p: V) {
         if mutating(op) && self.busy() {
             self.notify("Une opération est déjà en cours.", true);
@@ -283,16 +327,26 @@ impl Pilot {
                 demo.call(op, &p).map_err(|e| e.to_string()),
             ));
             ctx.request_repaint();
+        } else if op.starts_with("terminal") {
+            let req = TerminalRequest {
+                op,
+                payload: p,
+                seq,
+                generation: st.terminal_generation,
+            };
+            if !st
+                .terminal_tx
+                .as_ref()
+                .is_some_and(|queue| queue.send(req).is_ok())
+            {
+                let _ = tx.send(Event::Reply(op, seq, Err("Terminal déconnecté.".into())));
+            }
         } else if let Some(remote) = st.remote.clone() {
-            let term = st.terminal_generation;
             self.rt.spawn(async move {
-                let out = tx.clone();
-                let repaint = ctx.clone();
-                let emit = Arc::new(move |bytes| {
-                    let _ = out.send(Event::Output(term, bytes));
-                    repaint.request_repaint();
-                });
-                let result = remote.call(op, p, emit).await.map_err(|e| e.to_string());
+                let result = remote
+                    .call(op, p, Arc::new(|_| {}))
+                    .await
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(Event::Reply(op, seq, result));
                 ctx.request_repaint();
             });
@@ -382,7 +436,7 @@ impl Pilot {
                     match r {
                         Ok(remote) => {
                             self.form.key.clear();
-                            self.state.remote = Some(remote)
+                            self.attach(remote)
                         }
                         Err(e) => self.form.error = e,
                     }
@@ -469,7 +523,10 @@ impl Pilot {
             ui.set_width(455.);heading(ui,"Vérification SSH");ui.label(format!("Serveur [{}]:{}",self.form.host,self.form.port));
             ui.label("Comparez cette empreinte avec celle de votre serveur avant d’envoyer vos identifiants.");
             ui.monospace(&fp);
-            ui.horizontal(|ui|{if btn(ui,"Annuler"){answer=Some(false)}if primary(ui,"Faire confiance"){answer=Some(true)}});
+            ui.horizontal(|ui| {
+                if btn(ui, "Annuler") { answer = Some(false) }
+                if primary(ui, "Faire confiance") { answer = Some(true) }
+            });
         });
             if let Some(v) = answer {
                 let _ = tx.send(v);
@@ -538,7 +595,7 @@ impl eframe::App for Pilot {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx)
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, #[cfg(not(windows))] _: Option<&eframe::glow::Context>) {
         if let Some((_, tx)) = self.verify.take() {
             let _ = tx.send(false);
         }

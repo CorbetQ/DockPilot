@@ -80,7 +80,7 @@ impl Drawer {
                 } else {
                     let _ = writeln!(
                         summary,
-                        "{label}   {} → {}",
+                        "{label}   {} vers {}",
                         scalar(&self.original[key]),
                         scalar(&cfg[key])
                     );
@@ -113,7 +113,11 @@ fn console(ui: &mut Ui, content: &str, follow: bool) {
         });
 }
 fn safe_name(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or("fichier");
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' ']);
     let clean: String = name
         .chars()
         .map(|ch| {
@@ -124,11 +128,30 @@ fn safe_name(path: &str) -> String {
             }
         })
         .collect();
-    if clean.trim_matches('.').is_empty() {
-        "fichier".into()
-    } else {
-        clean
+    if clean.is_empty() {
+        return "fichier".into();
     }
+    // Windows reserves device names even with an extension, e.g. NUL.txt.
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let device = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            device,
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+        )
+    {
+        return format!("_{}", clean[..clean.len().min(254)].trim_end_matches('.'));
+    }
+    clean
+}
+fn tab_enabled(tab: usize, c: &V) -> bool {
+    !matches!(tab, 2 | 3) || running(c)
 }
 impl Pilot {
     pub(super) fn open_service(&mut self, c: &V, tab: usize) {
@@ -141,7 +164,11 @@ impl Pilot {
                 .any(|p| matches!(p["host"].as_u64(), Some(443 | 8443 | 9443))),
             ..Default::default()
         };
-        self.switch_tab(&mut d, c, tab);
+        if tab_enabled(tab, c) {
+            self.switch_tab(&mut d, c, tab);
+        } else {
+            self.notify("Démarrez le conteneur pour accéder à cet outil.", false);
+        }
         self.state.drawer = Some(d);
     }
     pub(super) fn close_service(&mut self) {
@@ -240,7 +267,7 @@ impl Pilot {
             }
         });
         ui.horizontal(|ui| {
-            if btn(ui, "← Retour") {
+            if btn(ui, "Retour") {
                 if !d.file.is_empty() {
                     d.file.clear()
                 } else {
@@ -352,6 +379,24 @@ impl Pilot {
             ui.colored_label(RED, e);
         }
     }
+    fn open_port(&mut self, port: u16, https: bool) {
+        if self.demo() {
+            self.notify("Ouvrez une connexion SSH pour accéder au service.", true);
+            return;
+        }
+        let Ok(ip) = self.host().parse::<std::net::IpAddr>() else {
+            self.notify("Adresse du serveur invalide.", true);
+            return;
+        };
+        let url = format!(
+            "{}://{}/",
+            if https { "https" } else { "http" },
+            std::net::SocketAddr::new(ip, port)
+        );
+        if open::that(url).is_err() {
+            self.notify("Impossible d’ouvrir le navigateur.", true);
+        }
+    }
     fn summary_ui(&mut self, ui: &mut Ui, t: Theme, d: &mut Drawer, c: &V) {
         let m = &self.state.live["containers"][short(&d.id)];
         let w = ui.available_width();
@@ -416,27 +461,20 @@ impl Pilot {
         for p in arr(&c["ports"]) {
             ui.horizontal(|ui| {
                 ui.label(format!(
-                    "{} → {}/{}",
+                    "{} vers {}/{}",
                     p["host"],
                     p["container"],
                     s(&p["protocol"])
                 ));
-                if p["protocol"] == "tcp" && running(c) && btn(ui, "Ouvrir dans le navigateur") {
-                    if self.demo() {
-                        self.notify("Ouvrez une connexion SSH pour accéder au service.", true)
-                    } else if let (Ok(ip), Some(port)) = (
-                        self.host().parse::<std::net::IpAddr>(),
-                        p["host"].as_u64().and_then(|n| u16::try_from(n).ok()),
-                    ) {
-                        let url = format!(
-                            "{}://{}/",
-                            if d.https { "https" } else { "http" },
-                            std::net::SocketAddr::new(ip, port)
-                        );
-                        if open::that(url).is_err() {
-                            self.notify("Impossible d’ouvrir le navigateur.", true)
-                        }
-                    }
+                if p["protocol"] == "tcp"
+                    && running(c)
+                    && let Some(port) = p["host"]
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|port| *port > 0)
+                    && btn(ui, "Ouvrir dans le navigateur")
+                {
+                    self.open_port(port, d.https);
                 }
             });
         }
@@ -555,12 +593,20 @@ impl Pilot {
                 if colored(ui,"Supprimer",RED){d.removing=true;self.act(&c,"remove")}
             }));
         });
+        if !running(&c) {
+            if d.tab == 3 { self.switch_tab(&mut d,&c,0); }
+            if d.tab == 2 && !d.ended && !self.demo() {
+                d.ended=true;
+                self.call("terminalClose",json!({}));
+            }
+        }
         ui.horizontal(|ui|{for (i,title) in TABS.into_iter().enumerate(){
-            if ui.selectable_label(d.tab==i,title).clicked()&&i!=d.tab{self.switch_tab(&mut d,&c,i)}
+            let response=ui.add_enabled(tab_enabled(i,&c),Button::selectable(d.tab==i,title))
+                .on_disabled_hover_text("Démarrez le conteneur pour accéder à cet outil.");
+            if response.clicked()&&i!=d.tab{self.switch_tab(&mut d,&c,i)}
         }});
         ui.separator();
         if self.state.pending.contains_key("action"){ui.spinner();}
-        if matches!(d.tab,2|3)&&!running(&c){ui.label("Démarrez le conteneur pour accéder à cet outil.");return}
         match d.tab{
             1=>self.logs_ui(ui,&mut d),
             2=>{
@@ -568,7 +614,12 @@ impl Pilot {
                 if self.demo(){ui.label("Terminal interactif disponible après connexion SSH.");}
                 else if self.state.pending.contains_key("terminalOpen"){ui.spinner();}
                 else if d.ended||self.state.errors.contains_key("terminalOpen"){
-                    self.feedback(ui,"terminalOpen");if btn(ui,"Rouvrir le terminal"){self.switch_tab(&mut d,&c,2)}
+                    self.feedback(ui,"terminalOpen");
+                    ui.horizontal(|ui| {
+                        ui.label("Terminal fermé · Lecture seule");
+                        if running(&c) && btn(ui,"Rouvrir le terminal"){self.switch_tab(&mut d,&c,2)}
+                    });
+                    console(ui,d.term.transcript(),true);
                 }else{for (op,args) in d.term.ui(ui){self.call(op,args);}}
             }
             3=>self.files_ui(ui,t,&mut d,&c),
@@ -603,6 +654,44 @@ impl Pilot {
                     self.notify("Projet introuvable. Actualisez l’inventaire.", true)
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_download_names() {
+        for (input, expected) in [
+            ("/foo/file.txt", "file.txt"),
+            ("/foo/.env", ".env"),
+            ("/foo/...", "fichier"),
+            ("/tmp/example... ", "example"),
+            ("/tmp/a:b", "a_b"),
+            ("/CON", "_CON"),
+            ("/nUl.txt", "_nUl.txt"),
+            ("/aux.", "_aux"),
+            ("/PRN.tar.gz", "_PRN.tar.gz"),
+            ("/com1", "_com1"),
+            ("/LpT9.log", "_LpT9.log"),
+            ("/COM10", "COM10"),
+            ("/LPT", "LPT"),
+            ("/contact.txt", "contact.txt"),
+        ] {
+            assert_eq!(safe_name(input), expected);
+        }
+    }
+
+    #[test]
+    fn stopped_container_disables_terminal_and_files() {
+        for tab in 0..TABS.len() {
+            assert_eq!(
+                tab_enabled(tab, &json!({"state":"exited"})),
+                !matches!(tab, 2 | 3)
+            );
+            assert!(tab_enabled(tab, &json!({"state":"running"})));
         }
     }
 }

@@ -1,12 +1,12 @@
 # DockPilot 2.0 pour Windows 11 ARM64
 
-DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC Windows ARM64. L’application de bureau et l’auxiliaire Linux sont écrits en Rust. L’interface native utilise egui et eframe. Vous pouvez lancer la démo sans serveur, puis vous connecter par SSH lorsque vous êtes prêt.
+DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC Windows ARM64. L’application de bureau et l’auxiliaire Linux sont écrits en Rust. L’interface native utilise egui et eframe avec Direct3D 12 sous Windows. Vous pouvez lancer la démo sans serveur, puis vous connecter par SSH lorsque vous êtes prêt.
 
 ## Télécharger et vérifier la version portable
 
 1. Connectez-vous à GitHub et ouvrez [DockPilot Windows ARM64 dans GitHub Actions](https://github.com/CorbetQ/DockPilot/actions/workflows/windows-arm64.yml).
 2. Choisissez une exécution réussie de la branche `main`, vérifiez le commit et consultez le résumé de la signature. Dans **Artifacts**, téléchargez **DockPilot-Windows-ARM64**. Seul cet artefact regroupe le programme Windows et les deux auxiliaires Linux.
-3. Extrayez l’archive fournie par GitHub dans un dossier vide. Vous devez y trouver `DockPilot-Windows-ARM64.zip` et `SHA256SUMS.txt`. Si l’artefact manque, vérifiez que l’étape de signature a réussi et que le téléchargement n’a pas expiré.
+3. Extrayez l’archive fournie par GitHub dans un dossier vide. Vous devez y trouver `DockPilot-Windows-ARM64.zip`, `SHA256SUMS.txt` et l’attestation `provenance.jsonl`. Si l’artefact manque, vérifiez que l’étape de signature a réussi et que le téléchargement n’a pas expiré.
 
 Ouvrez PowerShell dans ce dossier. Vérifiez la somme de contrôle du ZIP intérieur et comparez-la également à celle du résumé de l’exécution GitHub.
 
@@ -18,14 +18,14 @@ if ($hash -ne $expected) { throw "Somme SHA-256 incorrecte" }
 $hash
 ```
 
-Le workflow prévoit une attestation GitHub pour le ZIP et pour l’exécutable. Une [version récente de GitHub CLI](https://cli.github.com/) permet de vérifier que les fichiers proviennent du dépôt attendu. Utilisez `gh auth login` si nécessaire.
+GitHub Actions atteste le ZIP et l’exécutable puis vérifie leur provenance avec le commit de la compilation. Une [version récente de GitHub CLI](https://cli.github.com/) permet de vérifier que les fichiers proviennent du dépôt attendu. Utilisez `gh auth login` si nécessaire.
 
 ```powershell
-gh attestation verify $zip --repo CorbetQ/DockPilot
+gh attestation verify $zip --repo CorbetQ/DockPilot --bundle .\provenance.jsonl --source-ref refs/heads/main --signer-workflow CorbetQ/DockPilot/.github/workflows/windows-arm64.yml
 if ($LASTEXITCODE -ne 0) { throw "Provenance du ZIP non vérifiée" }
 Expand-Archive -LiteralPath $zip -DestinationPath .\Application
 $exe = ".\Application\DockPilot\DockPilot.exe"
-gh attestation verify $exe --repo CorbetQ/DockPilot
+gh attestation verify $exe --repo CorbetQ/DockPilot --bundle .\provenance.jsonl --source-ref refs/heads/main --signer-workflow CorbetQ/DockPilot/.github/workflows/windows-arm64.yml
 if ($LASTEXITCODE -ne 0) { throw "Provenance de l’exécutable non vérifiée" }
 Get-AuthenticodeSignature $exe | Format-List Status,StatusMessage,SignerCertificate,TimeStamperCertificate
 ```
@@ -80,7 +80,7 @@ Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Le s
 ## Utilisation quotidienne
 
 - **Vue d’ensemble** rassemble les indicateurs du serveur et les conteneurs. L’inventaire s’actualise environ toutes les 15 secondes.
-- **Conteneurs** donne accès aux commandes de démarrage, d’arrêt et de redémarrage, aux journaux et aux ports publiés. Choisissez le bon protocole web pour ouvrir le service dans le navigateur.
+- **Conteneurs** s’ouvre aussi avec **Ctrl + K** et donne accès aux commandes de démarrage, d’arrêt et de redémarrage, aux journaux et aux ports publiés. Choisissez le bon protocole web pour ouvrir le service dans le navigateur.
 - **Fichiers** permet de parcourir et de télécharger les fichiers d’un conteneur démarré, y compris les volumes montés. L’aperçu accepte les textes UTF‑8 jusqu’à 256 Kio. Les liens symboliques et les chemins `/proc`, `/sys` et `/dev` sont exclus. Un téléchargement est limité à 8 Gio et 15 minutes.
 - **Terminal** ouvre `/bin/sh` dans le conteneur en cours d’exécution. Les commandes peuvent modifier ses fichiers et les volumes. Les images minimales sans shell ne permettent pas cette fonction ni l’exploration des fichiers. La lecture des fichiers requiert également `cat`.
 - **Stockage** présente les systèmes de fichiers, les images et les volumes. Certains pilotes de stockage ne communiquent pas la taille des volumes.
@@ -188,6 +188,6 @@ DOCKPILOT_MONITOR_TEST_IMAGE=busybox:1.37 cargo test --locked -p dockpilot-agent
 
 ### Construire et signer avec GitHub Actions
 
-Le [workflow Windows ARM64](.github/workflows/windows-arm64.yml) prévoit des compilations Linux x86_64 et ARM64, les tests du bureau sur Windows ARM64, puis l’assemblage, la signature et l’attestation sur `main`. Il peut être lancé manuellement depuis **Actions** ou par les modifications prévues sur cette branche. Vérifiez chaque résultat dans le journal de l’exécution correspondante.
+Le [workflow Windows ARM64](.github/workflows/windows-arm64.yml) prévoit des compilations Linux x86_64 et ARM64, les tests du bureau et une ouverture réelle de sa fenêtre sur Windows ARM64, puis l’assemblage, la signature et l’attestation sur `main`. Il peut être lancé manuellement depuis **Actions** ou par les modifications prévues sur cette branche. Vérifiez chaque résultat dans le journal de l’exécution correspondante.
 
 Pour la signature de publication, configurez les secrets GitHub Actions `WINDOWS_CERTIFICATE_BASE64` (contenu binaire du PFX encodé en Base64, avec clé privée de signature de code) et `WINDOWS_CERTIFICATE_PASSWORD` (mot de passe du PFX). Gardez ces valeurs hors du dépôt, des journaux et des artefacts. Sans PFX configuré, la signature de test est utilisée. Un PFX fourni mais invalide fait échouer la signature de publication.

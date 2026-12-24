@@ -13,6 +13,7 @@ pub struct Terminal {
     parser: vt100::Parser,
     selection: Option<(Cell, Cell)>,
     first: bool,
+    transcript: Option<String>,
 }
 
 impl Default for Terminal {
@@ -21,6 +22,7 @@ impl Default for Terminal {
             parser: vt100::Parser::new(24, 80, 2000),
             selection: None,
             first: true,
+            transcript: None,
         }
     }
 }
@@ -114,7 +116,32 @@ fn key_sequence(key: Key, m: Modifiers, application: bool) -> Option<String> {
 
 impl Terminal {
     pub fn feed(&mut self, data: &[u8]) {
+        self.transcript = None;
         self.parser.process(data);
+    }
+
+    /// Keep the last output selectable without resizing or writing to a closed PTY.
+    pub(super) fn transcript(&mut self) -> &str {
+        self.transcript.get_or_insert_with(|| {
+            let screen = self.parser.screen_mut();
+            let (rows, cols) = screen.size();
+            let previous = screen.scrollback();
+            screen.set_scrollback(usize::MAX);
+            let mut remaining = screen.scrollback();
+            let mut text = String::new();
+            while remaining > 0 {
+                let count = remaining.min(usize::from(rows));
+                for row in screen.rows(0, cols).take(count) {
+                    text.push_str(&row);
+                    text.push('\n');
+                }
+                remaining -= count;
+                screen.set_scrollback(remaining);
+            }
+            text.push_str(&screen.contents());
+            screen.set_scrollback(previous);
+            text
+        })
     }
 
     fn scroll(&mut self, delta: isize) {
@@ -291,6 +318,21 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closed_terminal_preserves_output_and_scrollback() {
+        let mut term = Terminal::default();
+        for i in 0..55 {
+            term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        term.scroll(9);
+        assert!(term.transcript().starts_with("line 0\nline 1\n"));
+        assert!(term.transcript().ends_with("line 54"));
+        assert_eq!(term.transcript().lines().count(), 55);
+        assert_eq!(term.parser.screen().scrollback(), 9);
+        term.feed(b"last error");
+        assert!(term.transcript().ends_with("last error"));
+    }
+
     #[test]
     fn encoded_keys_and_grid() {
         assert_eq!(

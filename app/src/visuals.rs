@@ -450,7 +450,7 @@ impl Pilot {
         }
         let y=if f.by_key{373.}else{347.};
         let response=field(&mut form,box_at(a,0.,y,w-36.,68.),if f.by_key{"Phrase secrète (facultative)"}else{"Mot de passe SSH"},&mut f.password,if f.by_key{"Si la clé est chiffrée"}else{"Votre mot de passe"},!f.show,t);
-        if tool(&form,t,at(a,w-15.,y+44.),if f.show{"EyeOff"}else{"Eye"},"Afficher ou masquer"){f.show=!f.show}
+        if tool(&form,t,at(a,w-15.,y+44.),if f.show{"EyeOff"}else{"Eye"},"Afficher ou masquer"){f.show = !f.show}
         if response.lost_focus()&&ctx.input(|i|i.key_pressed(Key::Enter)){login=true}
         let b=box_at(a,0.,y+81.,w,44.);
         let res=hit(&form,b,"connect");

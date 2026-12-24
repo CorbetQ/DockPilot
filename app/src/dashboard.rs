@@ -282,10 +282,17 @@ impl Pilot {
                     label(
                         ui,
                         demo.left_bottom() + vec2(13., -18.),
-                        "Connecter un serveur  →",
+                        "Connecter un serveur",
                         if narrow { 11.5 } else { 12.5 },
                         t.primary,
                         true,
+                    );
+                    icon(
+                        ui,
+                        "ArrowRight",
+                        demo.left_bottom() + vec2(if narrow { 148. } else { 158. }, -18.),
+                        14.,
+                        t.primary,
                     );
                     logout |= hit(ui, demo, "end-demo").clicked()
                 }
@@ -947,7 +954,15 @@ impl Pilot {
         );
         if compact {
             let b = box_at(r, w - 109., 10., 95., 42.);
-            centered(ui, b.center(), "Tout voir  →", 13., t.primary, true);
+            centered(
+                ui,
+                b.center() - vec2(9., 0.),
+                "Tout voir",
+                13.,
+                t.primary,
+                true,
+            );
+            icon(ui, "ArrowRight", b.center() + vec2(29., 0.), 15., t.primary);
             if hit(ui, b, "all").clicked() {
                 self.go(Page::Containers);
                 return;
@@ -1067,14 +1082,36 @@ impl Pilot {
                 t.body,
                 false,
             );
-            let port = arr(&c["ports"])
+            let ports = arr(&c["ports"]);
+            let port = ports
                 .first()
                 .map(|p| format!("{}:{}", p["host"], p["container"]))
                 .unwrap_or_else(|| "—".into());
+            let port_width = (w - cols[4] - 151.).max(60.);
+            let port_size = ui
+                .painter()
+                .layout_no_wrap(port.clone(), font(12., true), t.primary)
+                .size()
+                .x;
+            if port_size + 25. < port_width {
+                let end = at(b, cols[4] + port_size + 13., 32.);
+                if ports.len() > 1 {
+                    centered(
+                        ui,
+                        end,
+                        &format!("+{}", ports.len() - 1),
+                        11.,
+                        t.primary,
+                        true,
+                    );
+                } else if ports.len() == 1 {
+                    icon(ui, "ExternalLink", end, 13., t.primary);
+                }
+            }
             ellipsis(
                 ui,
                 at(b, cols[4], 32.),
-                (w - cols[4] - 151.).max(60.),
+                port_width,
                 &port,
                 12.,
                 t.primary,
