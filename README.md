@@ -58,7 +58,11 @@ Si une empreinte, une signature ou la provenance est incorrecte, interrompez l�
 
 Transférez l’APK vérifié sur l’appareil et ouvrez-le. Si Android le demande, autorisez temporairement l’installation depuis cette source, puis retirez cette autorisation. Pour installer une mise à jour par-dessus la version existante, Android exige une signature compatible.
 
-Les APK de test utilisent une nouvelle clé à chaque compilation. Si la clé change, désinstallez la version précédente avant d’installer la suivante. **La désinstallation efface la configuration locale, les empreintes SSH et les exports de DockPilot.** Copiez les fichiers à conserver hors du dossier de l’application avant cette opération.
+Après la première installation signée avec la clé permanente, installez les APK suivants par-dessus la version existante. Le même identifiant `com.corbetq.dockpilot`, le même certificat de signature et un `versionCode` croissant permettent de conserver le stockage de l’application.
+
+**Cas particulier de la v2.1.0** — L’APK publié avec cette version utilise une clé éphémère supprimée après compilation. Une nouvelle clé ne peut pas autoriser sa mise à jour sur place. Gardez cette installation jusqu’à la disponibilité du premier APK signé de manière permanente. Si vous n’avez pas installé la v2.1.0, attendez ce nouvel APK.
+
+Avant la transition depuis la v2.1.0, notez l’adresse IP, le port et le compte SSH. Conservez vos identifiants séparément. Copiez les fichiers et journaux exportés hors du dossier de DockPilot, généralement `Android/data/com.corbetq.dockpilot/files/Download/`. Si Android en interdit l’accès, récupérez les originaux sur le serveur avant toute désinstallation. Vérifiez vos copies. **Désinstaller efface les données locales**, notamment le profil, le thème, les empreintes des serveurs et les exports. La sauvegarde automatique Android est désactivée. Les conteneurs, les projets et l’historique du collecteur restent sur le serveur. Lors de la reconnexion, vérifiez de nouveau l’empreinte SSH du serveur.
 
 ## Premier lancement et connexion SSH
 
@@ -233,15 +237,28 @@ signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
 ### Publication et signature avec GitHub Actions
 
-Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 14 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
+Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 14 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, une fois la signature Android configurée, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
 
 Utilisez de préférence un tag de version sémantique comme `v2.2.0`. L’exécutable Windows et l’APK reprennent alors automatiquement ce numéro. Pour les compilations hors tag, la version provient du `Cargo.toml` du dépôt. Poussez les tags un à un depuis le commit à distribuer. Un tag existant et sa publication ne doivent pas être réutilisés pour remplacer des fichiers.
 
-Configurez les secrets de signature dans **Settings → Secrets and variables → Actions**. Gardez les clés privées, les magasins de clés et les mots de passe hors du dépôt, des journaux et des artefacts.
+#### Activer la signature Android permanente
 
-| Plateforme | Secrets GitHub Actions |
-| --- | --- |
-| Windows | `WINDOWS_CERTIFICATE_BASE64` contient le PFX de signature de code avec sa clé privée, encodé en Base64. `WINDOWS_CERTIFICATE_PASSWORD` contient son mot de passe. Sans PFX, le workflow crée un certificat de test. Un PFX invalide bloque la signature. |
-| Android | `ANDROID_KEYSTORE_BASE64` contient le magasin PKCS12 ou JKS encodé en Base64. Configurez aussi `ANDROID_KEYSTORE_PASSWORD` et `ANDROID_KEY_ALIAS`. `ANDROID_KEY_PASSWORD` est facultatif et reprend par défaut le mot de passe du magasin. |
+Sur un PC Windows 11 de confiance, installez [GitHub CLI](https://cli.github.com/) et authentifiez le compte qui gère les secrets d’environnement de `CorbetQ/DockPilot`. Lancez le [script de configuration](android/Install-DockPilotSigning.ps1) depuis le dépôt vérifié.
 
-Si tous les secrets Android sont absents, le workflow génère une clé de test temporaire par compilation. Une configuration incomplète bloque la signature. Pour faciliter les mises à jour, configurez une clé stable dès la première publication et sauvegardez-la en lieu sûr.
+```powershell
+gh auth status --hostname github.com
+.\android\Install-DockPilotSigning.ps1
+```
+
+1. Choisissez un mot de passe robuste pour votre sauvegarde. Le script génère une clé RSA de 3 072 bits et un certificat valable 40 ans. S’il trouve la sauvegarde, il la réutilise. N’exécutez qu’une instance à la fois.
+2. Conservez une copie hors ligne du dossier `%LOCALAPPDATA%\DockPilot-Signing`, notamment `DockPilot-Android.p12` et son empreinte publique `DockPilot-Android.sha256`. Gardez le mot de passe séparément dans un gestionnaire de mots de passe. GitHub ne permet pas de relire la clé privée.
+3. Le script transmet à GitHub CLI par son entrée standard une copie de transfert PKCS12 en Base64 sans mot de passe. Cette valeur **contient la clé privée**. Seul le secret `ANDROID_SIGNING_P12` dans l’environnement [android-signing](https://github.com/CorbetQ/DockPilot/settings/environments) doit la recevoir. La sauvegarde locale reste chiffrée avec votre mot de passe. Ne publiez ni fichier privé ni valeur de secret. Le script refuse de remplacer un secret existant. Si la CLI est indisponible, le mode manuel nécessite votre accord et un presse-papiers privé sans historique ni synchronisation.
+4. Dans [Vérifier la clé Android](https://github.com/CorbetQ/DockPilot/actions/workflows/android-signing.yml), vérifiez la réussite de l’exécution **workflow_dispatch** sur `main` et comparez le SHA-256 du certificat avec votre fichier local. Ce contrôle signe un APK de test sans le publier. Si nécessaire, utilisez **Run workflow**. Le contrôle automatique d’un push peut seulement signaler une clé absente.
+
+À chaque nouveau tag, GitHub Actions vérifie l’APK signé avec `apksigner` et compare son certificat et son numéro de version à ceux du dernier APK publié, préversions incluses. Seul le fichier de test original de la v2.1.0 est exclu de la comparaison. Une clé manquante, une configuration ambiguë, une autre signature ou un numéro de version non croissant bloquent la publication. Le test de l’émulateur conserve sa signature jetable isolée. Sans secret, les tests de `main` peuvent réussir sans produire de distribution signée.
+
+En cas de perte du secret, restaurez le dossier de sauvegarde sur un poste de confiance avant de relancer le script. Comparez l’empreinte publique à celle de la dernière version permanente. Ne créez pas de nouvelle clé pour remplacer la précédente. Le mode historique reste compatible avec `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` et, si nécessaire, `ANDROID_KEY_PASSWORD`. Ne combinez pas ce mode avec `ANDROID_SIGNING_P12`.
+
+#### Signature Windows
+
+Dans **Settings → Secrets and variables → Actions**, `WINDOWS_CERTIFICATE_BASE64` contient le PFX de signature de code avec sa clé privée, encodé en Base64. `WINDOWS_CERTIFICATE_PASSWORD` contient son mot de passe. Sans PFX, le workflow crée un certificat de test Windows. Un PFX invalide bloque la signature.

@@ -148,9 +148,13 @@ jobs:
     name: Signer et vérifier Android ARM64
     runs-on: ubuntu-24.04
     needs: android
+    environment: android-signing
     outputs:
-      test_key: ${{ steps.sign.outputs.test_key }}
+      fingerprint: ${{ steps.sign.outputs.fingerprint }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unsigned-android
@@ -160,42 +164,37 @@ jobs:
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
           fi
       - id: sign
-        name: Signature APK
+        name: Signer avec la clé Android permanente
         env:
+          ANDROID_SIGNING_P12: ${{ secrets.ANDROID_SIGNING_P12 }}
           STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          umask 077
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          store="$RUNNER_TEMP/android.p12"
-          trap 'rm -f "$store"' EXIT
-          if [[ -z "$STORE$STORE_PASS$KEY_ALIAS$KEY_PASS" ]]; then
-            echo "test_key=true" >> "$GITHUB_OUTPUT"
-            echo "Clé de test Android temporaire. Une mise à jour nécessitera une réinstallation." >> "$GITHUB_STEP_SUMMARY"
-            export STORE_PASS="$(openssl rand -hex 28)"
-            echo "::add-mask::$STORE_PASS"
-            KEY_ALIAS=dockpilot-test
-            keytool -genkeypair -keystore "$store" -storepass:env STORE_PASS -alias "$KEY_ALIAS" \
-              -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=DockPilot Android Test"
-          else
-            : "${STORE:?Keystore absent}" "${STORE_PASS:?Mot de passe absent}" "${KEY_ALIAS:?Alias absent}"
-            echo "test_key=false" >> "$GITHUB_OUTPUT"
-            printf '%s' "$STORE" | base64 --decode > "$store"
+          if [[ -z "$ANDROID_SIGNING_P12$STORE$STORE_PASS$KEY_ALIAS$KEY_PASS" && "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "::warning::Clé Android absente. Tests terminés sans signature de distribution."
+            echo "Configurez la clé Android avant le prochain tag. Aucune distribution signée." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
-          export KEY_PASS="${KEY_PASS:-$STORE_PASS}"
+          bash android/sign.sh
+      - name: Vérifier la compatibilité des mises à jour
+        if: steps.sign.outputs.fingerprint != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
           apk=DockPilot-Android-ARM64.apk
-          "$tools/apksigner" sign --ks "$store" --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" unsigned.apk
-          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          bash android/verify-update.sh
           "$tools/zipalign" -c -P 16 4 "$apk"
           unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libdockpilot.so'
           for arch in aarch64 x86_64; do
             unzip -Z1 "$apk" | grep -Fx "assets/agents/dockpilot-agent-$arch"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sign.outputs.fingerprint != ''
         with:
           name: signed-android
           path: DockPilot-Android-ARM64.apk
@@ -205,6 +204,7 @@ jobs:
   sign:
     name: Signer Windows et attester les trois binaires
     needs: [agent, desktop, apk]
+    if: needs.apk.outputs.fingerprint != ''
     outputs:
       test_key: ${{ steps.authenticode.outputs.test_key }}
     runs-on: windows-latest
@@ -311,7 +311,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          ANDROID_TEST: ${{ needs.apk.outputs.test_key }}
+          ANDROID_CERT: ${{ needs.apk.outputs.fingerprint }}
           WINDOWS_TEST: ${{ needs.sign.outputs.test_key }}
         run: |
           set -euo pipefail
@@ -341,10 +341,10 @@ jobs:
               echo '> Windows utilise une signature de test auto-signée. Un avertissement d’éditeur inconnu est possible. N’ajoutez pas le certificat aux autorités de confiance.'
               echo
             fi
-            if [[ "$ANDROID_TEST" == true ]]; then
-              echo '> Cet APK utilise une clé de test temporaire. Si la clé de votre version précédente diffère, sauvegardez vos exports puis désinstallez cette version avant de continuer. Les données locales seront effacées.'
-              echo
-            fi
+            echo "Certificat Android permanent (SHA-256) \`$ANDROID_CERT\`"
+            echo
+            echo '> Si vous utilisez encore la v2.1.0, copiez vos exports et notez votre profil SSH avant de la désinstaller. Sa clé temporaire ne permet pas une mise à jour directe. Les versions signées avec la même clé permanente se mettent à jour sur place.'
+            echo
             echo "### Sommes SHA-256"
             echo
             echo '```'

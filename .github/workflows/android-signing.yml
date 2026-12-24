@@ -3,40 +3,63 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/android-signing.yml']
+    paths: ['.github/workflows/android-signing.yml', 'android/sign.sh', 'android/verify-update.sh', 'android/*DockPilotSigning.ps1']
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
+  installer:
+    if: github.event_name == 'push'
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tester la sauvegarde et la restauration sans connexion
+        shell: powershell
+        run: ./android/Test-DockPilotSigning.ps1
+      - name: Vérifier aussi PowerShell 7
+        shell: pwsh
+        run: ./android/Test-DockPilotSigning.ps1
   verify:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: android-signing
     steps:
-      - name: Vérifier le certificat de signature sans publier d’APK
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Préparer un APK de vérification sans données
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          if [[ ! -x "$tools/apksigner" || ! -f "$jar" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-35"
+          fi
+          mkdir -p res/drawable-nodpi
+          cp assets/icon.png res/drawable-nodpi/dockpilot.png
+          "$tools/aapt2" compile --dir res -o resources.zip
+          "$tools/aapt2" link -I "$jar" --manifest android/AndroidManifest.xml --version-code 1 resources.zip -o unsigned.apk
+      - name: Tester la signature sans publier d’APK
+        id: test
         env:
+          ANDROID_SIGNING_P12: ${{ secrets.ANDROID_SIGNING_P12 }}
           STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [[ -z "$STORE$STORE_PASS$KEY_ALIAS$KEY_PASS" && "$GITHUB_EVENT_NAME" == push ]]; then
-            echo "::warning::Aucune clé permanente disponible. Configurez les secrets Android avant publication."
+          if [[ -z "$ANDROID_SIGNING_P12$STORE$STORE_PASS$KEY_ALIAS$KEY_PASS" && "$GITHUB_EVENT_NAME" == push ]]; then
+            echo "::warning::Aucune clé permanente disponible. Les publications Android sont bloquées."
+            echo 'Clé permanente absente. La publication sur tag est bloquée.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          : "${STORE:?Keystore absent}" "${STORE_PASS:?Mot de passe absent}" "${KEY_ALIAS:?Alias absent}"
-          umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          cd "$dir"
-          printf '%s' "$STORE" | base64 --decode > android.p12
-          export KEY_PASS="${KEY_PASS:-$STORE_PASS}"
-          keytool -exportcert -keystore android.p12 -storepass:env STORE_PASS -alias "$KEY_ALIAS" -file signing.der
-          openssl x509 -in signing.der -inform der -checkend 31536000 -noout
-          echo "DockPilot" > test.txt
-          jar cf unsigned.jar test.txt
-          jarsigner -keystore android.p12 -storepass:env STORE_PASS -keypass:env KEY_PASS             -signedjar signed.jar unsigned.jar "$KEY_ALIAS"
-          jarsigner -verify signed.jar
-          echo "Empreinte SHA-256 du certificat Android" >> "$GITHUB_STEP_SUMMARY"
-          sha256sum signing.der | cut -d' ' -f1 | tee -a "$GITHUB_STEP_SUMMARY"
+          bash android/sign.sh
+      - name: Comparer le certificat à la dernière version
+        if: steps.test.outputs.fingerprint != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash android/verify-update.sh --certificate-only
