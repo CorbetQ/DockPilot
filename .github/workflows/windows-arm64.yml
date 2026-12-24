@@ -101,17 +101,9 @@ jobs:
           retention-days: 2
 
   android:
-    name: Android ${{ matrix.abi }}
+    name: Android ARM64
     needs: agent
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a
-            target: aarch64-linux-android
-          - abi: x86_64
-            target: x86_64-linux-android
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,8 +115,8 @@ jobs:
           path: target/agents
       - name: Compiler l’APK NativeActivity
         env:
-          ABI: ${{ matrix.abi }}
-          TARGET: ${{ matrix.target }}
+          ABI: arm64-v8a
+          TARGET: aarch64-linux-android
           VERSION_CODE: ${{ github.run_number }}
         run: |
           set -euo pipefail
@@ -135,19 +127,17 @@ jobs:
           fi
           rustup target add "$TARGET"
           bash android/build.sh "$ABI"
-      - name: Lancer la version de contrôle sur Android 14
-        if: matrix.abi == 'x86_64'
-        timeout-minutes: 12
+      - name: Tester l’APK ARM64 sur Android 14
+        timeout-minutes: 10
         run: bash android/emulator.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && matrix.abi == 'x86_64'
+        if: always()
         with:
           name: android-test
-          path: target/android/x86_64/*.png
+          path: target/android/arm64-v8a/*.png
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.abi == 'arm64-v8a'
         with:
           name: unsigned-android
           path: target/android/arm64-v8a/unsigned.apk
