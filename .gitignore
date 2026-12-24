@@ -1,0 +1,8 @@
+/target/
+/dist/
+/screenshots/
+*.pfx
+*.p12
+*.key
+*.pem
+.env

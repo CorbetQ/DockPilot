@@ -1,0 +1,147 @@
+name: DockPilot Windows ARM64
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.*', 'app/**', 'agent/**', 'README.md', 'assets/**', '.github/workflows/windows-arm64.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockpilot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+          cargo +stable test --locked -p dockpilot-agent
+          cargo +stable build --release --locked -p dockpilot-agent --target ${{ matrix.arch }}-unknown-linux-musl
+          cp target/${{ matrix.arch }}-unknown-linux-musl/release/dockpilot-agent dockpilot-agent-${{ matrix.arch }}
+          file dockpilot-agent-${{ matrix.arch }}
+          ! readelf -l dockpilot-agent-${{ matrix.arch }} | grep -q INTERP
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.arch }}
+          path: dockpilot-agent-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 2
+
+  desktop:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Tester et compiler en Rust natif
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest https://win.rustup.rs/aarch64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable-aarch64-pc-windows-msvc test -p dockpilot --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable-aarch64-pc-windows-msvc build -p dockpilot --locked --release --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = "target/aarch64-pc-windows-msvc/release/dockpilot.exe"
+          $pe = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          if ([BitConverter]::ToUInt16($pe, [BitConverter]::ToInt32($pe,60)+4) -ne 0xaa64) { throw 'ARM64 requis' }
+          New-Item -Type Directory -Path build
+          Copy-Item $exe build/DockPilot.exe
+          Copy-Item README.md build/
+          Copy-Item assets/*LICENSE* build/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: build/
+          if-no-files-found: error
+          retention-days: 2
+
+  sign:
+    if: github.ref == 'refs/heads/main'
+    needs: [agent, desktop]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: desktop
+          path: DockPilot
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: agent-*
+          merge-multiple: true
+          path: DockPilot/agents
+      - name: Signature Authenticode et vérifications
+        shell: pwsh
+        env:
+          PFX: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'DockPilot/DockPilot.exe').Path
+          $real = -not [string]::IsNullOrWhiteSpace($env:PFX)
+          if ($real) {
+            $bytes = [Convert]::FromBase64String($env:PFX)
+            $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:PFX_PASSWORD, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
+            if (-not $cert.HasPrivateKey) { throw 'Clé de signature indisponible' }
+            $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { throw "Échec de signature ou horodatage ($($signature.Status))" }
+            'Signature Authenticode vérifiée et horodatée.' >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            $cert = New-SelfSignedCertificate -Subject 'CN=DockPilot Test Build' -Type CodeSigningCert -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddMonths(6)
+            $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
+            'Signature de test auto-signée. Windows ne reconnaîtra pas cet éditeur. Ne pas ajouter le certificat aux autorités de confiance.' | Set-Content DockPilot/SIGNATURE-TEST.txt
+            Get-Content DockPilot/SIGNATURE-TEST.txt >> $env:GITHUB_STEP_SUMMARY
+          }
+          $check = Get-AuthenticodeSignature $exe
+          if ($check.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or $check.Status -in @('HashMismatch','NotSigned','NotSupportedFileFormat')) { throw 'Signature invalide' }
+          $pe = [IO.File]::ReadAllBytes($exe)
+          $table = [BitConverter]::ToInt32($pe,60)+24+112+32
+          $offset = [BitConverter]::ToInt32($pe,$table)
+          $length = [BitConverter]::ToInt32($pe,$offset)
+          $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+          $cms.Decode([byte[]]$pe[($offset+8)..($offset+$length-1)])
+          $cms.CheckSignature($true)
+          $cert.Dispose()
+          $zip = 'DockPilot-Windows-ARM64.zip'
+          Compress-Archive DockPilot -DestinationPath $zip
+          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+          "SHA-256 $digest" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            DockPilot/DockPilot.exe
+            DockPilot-Windows-ARM64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DockPilot-Windows-ARM64
+          path: |
+            DockPilot-Windows-ARM64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
