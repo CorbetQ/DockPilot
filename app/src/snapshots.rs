@@ -133,7 +133,7 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
                     panic!("Unexpected native callback in snapshot")
                 };
                 let texture = &atlas[&mesh.texture_id];
-                for indices in mesh.indices.chunks_exact(3) {
+                for indices in mesh.indices.as_chunks::<3>().0 {
                     let vertices = std::array::from_fn(|i| mesh.vertices[indices[i] as usize]);
                     triangle(&mut canvas, texture, item.clip_rect, vertices);
                 }

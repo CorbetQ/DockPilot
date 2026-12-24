@@ -354,7 +354,11 @@ impl Pilot {
         let active = cs.iter().filter(|v| running(v)).count();
         let mem = ratio(&v["ram"], &v["ramTotal"]);
         let disk = ratio(&v["disk"], &v["diskTotal"]);
-        let online = (!cs.is_empty()).then(|| active as f64 / cs.len() as f64 * 100.);
+        let online = if cs.is_empty() {
+            None
+        } else {
+            Some(active as f64 / cs.len() as f64 * 100.)
+        };
         let metrics = [
             (
                 "Processeur",

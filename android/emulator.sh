@@ -41,8 +41,19 @@ timeout 45 adb shell am start -W -n com.corbetq.dockpilot/android.app.NativeActi
 sleep 5
 adb exec-out screencap -p > login.png
 adb shell pidof com.corbetq.dockpilot
-adb shell input tap 540 1920
+# Compare the middle of both frames, excluding system bars and their clock.
+# Android screencap without -p produces raw pixels with a short header.
+adb exec-out screencap > "$RUNNER_TEMP/login.raw"
+adb shell input tap 540 1980
 sleep 3
 adb exec-out screencap -p > dashboard.png
+adb exec-out screencap > "$RUNNER_TEMP/dashboard.raw"
+size=$(stat -c %s "$RUNNER_TEMP/login.raw")
+test "$size" -gt 1000000
+test "$size" -eq "$(stat -c %s "$RUNNER_TEMP/dashboard.raw")"
+if cmp -s -i "$((size / 4))" -n "$((size / 2))" "$RUNNER_TEMP/login.raw" "$RUNNER_TEMP/dashboard.raw"; then
+  echo "L’écran n’a pas changé après le lancement de la démo." >&2
+  exit 1
+fi
 adb shell pidof com.corbetq.dockpilot
 adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'

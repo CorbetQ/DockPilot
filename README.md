@@ -235,6 +235,8 @@ signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
 Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 14 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
 
+Utilisez de préférence un tag de version sémantique comme `v2.2.0`. L’exécutable Windows et l’APK reprennent alors automatiquement ce numéro. Pour les compilations hors tag, la version provient du `Cargo.toml` du dépôt. Poussez les tags un à un depuis le commit à distribuer. Un tag existant et sa publication ne doivent pas être réutilisés pour remplacer des fichiers.
+
 Configurez les secrets de signature dans **Settings → Secrets and variables → Actions**. Gardez les clés privées, les magasins de clés et les mots de passe hors du dépôt, des journaux et des artefacts.
 
 | Plateforme | Secrets GitHub Actions |

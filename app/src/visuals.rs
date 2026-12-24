@@ -463,7 +463,7 @@ impl Pilot {
         let demo=box_at(a,0.,y+133.,w,28.);
         centered(&form,demo.center(),"Explorer la démo   ›",13.,t.primary,true);
         if hit(&form,demo,"demo").clicked(){show_demo=true}
-        label(ui,pos2(x,screen.bottom()-22.),concat!("DockPilot ", env!("CARGO_PKG_VERSION"), "  ·  Rust"),12.,t.muted,false);
+        label(ui,pos2(x,screen.bottom()-22.),concat!("DockPilot ", env!("DOCKPILOT_VERSION"), "  ·  Rust"),12.,t.muted,false);
         right(ui,pos2(screen.right()-x,screen.bottom()-22.),"Auxiliaire Linux temporaire via SSH  ·  Le secret n’est jamais enregistré.",12.,t.muted,false);
         if f.help{
             let popup=Modal::new(Id::new("help_dialog")).frame(t.panel()).show(ctx,|ui|{
