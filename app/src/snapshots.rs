@@ -102,6 +102,17 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
     visuals::style(&ctx, app.dark);
     if demo {
         app.state.demo = Some(Default::default());
+        if name.contains("updates") {
+            app.go(super::Page::Containers);
+            app.state.updates.open = true;
+            app.call("inventory", serde_json::json!({}));
+            app.process();
+            app.scan_images(None);
+        }
+    } else if name.contains("access") {
+        app.form.user = "alex".into();
+        app.form.choose_access = true;
+        app.form.access = super::access::Mode::Sudo;
     }
     let mut atlas = Atlas::new();
     let size = vec2(width as f32, height as f32);
@@ -178,6 +189,9 @@ fn snapshots() {
     capture("android-login.png", false, 390, 844);
     capture("android-dashboard.png", true, 390, 844);
     capture("android-small.png", false, 320, 640);
+    capture("android-updates.png", true, 390, 844);
+    capture("android-access.png", false, 390, 844);
+    capture("desktop-updates.png", true, WIDTH, HEIGHT);
 }
 
 /// Exercise the actual egui hit targets, including the overlay on top of the table.

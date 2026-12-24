@@ -20,7 +20,7 @@ fn divider(ui: &Ui, r: Rect, t: Theme) {
         .line_segment([r.left_top(), r.right_top()], (1., t.line));
 }
 
-fn action(ui: &mut Ui, title: &str, color: Option<Color32>) -> bool {
+pub(super) fn action(ui: &mut Ui, title: &str, color: Option<Color32>) -> bool {
     let mut button = Button::new(title).corner_radius(12);
     if let Some(color) = color {
         button = Button::new(RichText::new(title).color(WHITE))
@@ -33,7 +33,7 @@ fn action(ui: &mut Ui, title: &str, color: Option<Color32>) -> bool {
         .clicked()
 }
 
-fn card(ui: &mut Ui, t: Theme, show: impl FnOnce(&mut Ui)) {
+pub(super) fn card(ui: &mut Ui, t: Theme, show: impl FnOnce(&mut Ui)) {
     t.panel().inner_margin(15).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 9.;
@@ -148,7 +148,7 @@ impl Pilot {
                 view.spacing_mut().interact_size.y = 44.;
                 view.spacing_mut().item_spacing = vec2(8., 11.);
                 ScrollArea::vertical()
-                    .id_salt(("page", page as u8))
+                    .id_salt(("page", page as u8, self.state.updates.open))
                     .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
                     .show(&mut view, |ui| {
@@ -433,11 +433,21 @@ impl Pilot {
     }
 
     fn mobile_containers(&mut self, ui: &mut Ui, t: Theme) {
+        let mut search = row(ui, 46.);
+        let width = (search.width() * 0.43).min(160.);
+        let button =
+            Rect::from_min_max(search.right_top() - vec2(width, 0.), search.right_bottom());
+        self.updates_button(ui, t, button);
+        if self.state.updates.open {
+            label(ui, search.left_center(), "Mises à jour", 17., t.text, true);
+            self.updates_page(ui, t);
+            return;
+        }
+        search.max.x = button.left() - 8.;
         let st = &mut self.state;
-        let search = row(ui, 46.);
         let mut field = child(ui, search.expand(1.), "find");
         let text = TextEdit::singleline(&mut st.query)
-            .hint_text("Rechercher un conteneur…")
+            .hint_text("Rechercher…")
             .desired_width(search.width())
             .margin(Margin::symmetric(12, 10));
         let edit = field.put(search, text);
@@ -1271,6 +1281,8 @@ impl Pilot {
     }
 
     fn mobile_settings(&mut self, ui: &mut Ui, t: Theme) -> bool {
+        #[cfg(target_os = "android")]
+        self.notification_settings(ui, t);
         let mut logout = false;
         let demo = self.demo();
         let inv = &self.state.inv;
@@ -1287,6 +1299,14 @@ impl Pilot {
                 ("Serveur", s(&inv["hostname"])),
                 ("Adresse IP", self.host()),
                 ("Identifiant", if demo { "root" } else { &self.form.user }),
+                (
+                    "Droits",
+                    if demo {
+                        "Simulation"
+                    } else {
+                        self.form.access.label()
+                    },
+                ),
                 ("Port SSH", if demo { "22" } else { &self.form.port }),
                 ("Système", s(&inv["os"])),
                 ("Docker Engine", s(&inv["engine"])),

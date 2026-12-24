@@ -1,10 +1,12 @@
 //! One authenticated SSH transport, with separate channels for each request,
 //! the interactive terminal and the lifetime of the temporary Linux agent.
+mod elevation;
 mod files;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use elevation::{Elevation, Input, Session};
 use russh::{
     Channel, ChannelMsg, ChannelWriteHalf, Disconnect, client,
     keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
@@ -36,7 +38,6 @@ use std::env;
 const MIB: usize = 1024 * 1024;
 const DOCKER: &str = "docker --host unix:///var/run/docker.sock";
 const MISMATCH: &str = "Empreinte SSH modifiée. Connexion bloquée. Vérifiez le serveur avant de réinitialiser la confiance.";
-type Session = client::Handle<HostCheck>;
 type SshChannel = Channel<client::Msg>;
 type Emit = Arc<dyn Fn(Option<Vec<u8>>) + Send + Sync>;
 
@@ -146,10 +147,11 @@ fn text<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 async fn login(
-    p: Value,
+    mut p: Value,
     verify: impl FnOnce(String) -> bool + Send + 'static,
     path: &Path,
 ) -> Result<Session> {
+    let elevation = Elevation::take(&mut p)?;
     let host: IpAddr = text(&p, "host")?.parse().context("Adresse IP invalide.")?;
     let port = p["port"]
         .as_u64()
@@ -247,7 +249,7 @@ async fn login(
         fingerprint,
     )
     .context("Enregistrement du profil SSH impossible.")?;
-    Ok(session)
+    Ok(Session::new(session, elevation))
 }
 
 // Ignore stderr: it can contain credentials, environment variables or YAML.
@@ -260,16 +262,14 @@ async fn stream(
     seconds: u64,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let mut ch = timeout(Duration::from_secs(15), ssh.channel_open_session())
-        .await
-        .context("Délai d’ouverture du canal SSH dépassé.")?
-        .context("Canal SSH indisponible.")?;
+    let mut ch = ssh.open(cmd, Input::Stream(input.len())).await?;
     let result = timeout(Duration::from_secs(seconds), async {
-        ch.exec(true, cmd).await?;
         if !input.is_empty() {
             ch.data_bytes(input).await?;
         }
-        ch.eof().await?;
+        if !ssh.raw_stream {
+            ch.eof().await?;
+        }
         let mut size = 0u64;
         let mut status = None;
         while let Some(message) = ch.wait().await {
@@ -326,7 +326,7 @@ dir=$(mktemp -d .dockpilot-XXXXXXXXXXXX)
 trap 'rm -f -- "$dir/agent"; rmdir -- "$dir"' EXIT
 trap 'exit 1' HUP TERM INT
 printf '%s\n' "$dir"
-cat >/dev/null"#;
+IFS= read -r _ || :"#;
 
 fn checked_dir(value: &str) -> Result<&str> {
     let suffix = value
@@ -340,8 +340,7 @@ fn checked_dir(value: &str) -> Result<&str> {
 }
 
 async fn start_guard(ssh: &Session) -> Result<(SshChannel, String)> {
-    let mut guard = ssh.channel_open_session().await?;
-    guard.exec(true, GUARD).await?;
+    let mut guard = ssh.open(GUARD, Input::Guard).await?;
     let mut name = Vec::new();
     while let Some(message) = guard.wait().await {
         match message {
@@ -362,6 +361,7 @@ async fn start_guard(ssh: &Session) -> Result<(SshChannel, String)> {
 
 async fn stop_guard(mut guard: SshChannel) {
     let _ = timeout(Duration::from_secs(4), async {
+        let _ = guard.data_bytes("close\n").await;
         let _ = guard.eof().await;
         while let Some(msg) = guard.wait().await {
             if matches!(msg, ChannelMsg::Close) {
@@ -379,9 +379,11 @@ async fn deploy(
 ) -> Result<Remote> {
     let check =
         format!("{DOCKER} version --format '{{{{.Server.Version}}}}' >/dev/null && uname -m");
-    let arch = run(&ssh, &check, vec![], 128, 15).await.context(
-        "SSH connecté, mais Docker est inaccessible. Vérifiez le moteur et les droits du compte.",
-    )?;
+    let arch = run(&ssh, &check, vec![], 128, 15).await.map_err(|err| {
+        if ssh.rejected() { err } else {
+            err.context("SSH connecté, mais Docker est inaccessible. Vérifiez le moteur et les droits du compte.")
+        }
+    })?;
     let arch = match std::str::from_utf8(&arch)?.trim() {
         "x86_64" | "amd64" => "x86_64",
         "aarch64" | "arm64" => "aarch64",
@@ -474,7 +476,7 @@ fn dimensions(p: &Value) -> Result<(u32, u32)> {
 
 impl Remote {
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire) || self.ssh.is_closed()
+        self.closed.load(Ordering::Acquire) || self.ssh.client.is_closed()
     }
 
     pub async fn close(&self) {
@@ -489,8 +491,10 @@ impl Remote {
         if let Some(guard) = self.guard.lock().await.take() {
             stop_guard(guard).await;
         }
+        self.ssh.forget().await;
         let _ = self
             .ssh
+            .client
             .disconnect(Disconnect::ByApplication, "", "fr")
             .await;
     }
@@ -507,12 +511,12 @@ impl Remote {
             }
             let id = files::container(p)?;
             let (cols, rows) = dimensions(p)?;
-            let channel = self.ssh.channel_open_session().await?;
-            channel
-                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
-                .await?;
-            channel
-                .exec(true, format!("{DOCKER} exec -it {id} /bin/sh"))
+            let channel = self
+                .ssh
+                .open(
+                    &format!("{DOCKER} exec -it {id} /bin/sh"),
+                    Input::Terminal(cols, rows),
+                )
                 .await?;
             let (mut input, writer) = channel.split();
             let reader = tokio::spawn(async move {
@@ -560,9 +564,12 @@ impl Remote {
                 Ok(Value::Null)
             }
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
-            | "composeApply" | "history" | "live" | "collector" => {
+            | "composeApply" | "history" | "live" | "collector" | "checkUpdates"
+            | "updateContainer" => {
                 let seconds = match op {
                     "composeApply" | "recreate" => 900,
+                    "checkUpdates" => 110,
+                    "updateContainer" => 900,
                     "live" => 20,
                     _ => 120,
                 };

@@ -578,6 +578,8 @@ impl Pilot {
             }
         }
         ui.separator();
+        self.image_actions(ui, t, c);
+        ui.separator();
         for (k, v) in [
             ("Identifiant", short(&d.id)),
             ("Image", s(&c["image"])),

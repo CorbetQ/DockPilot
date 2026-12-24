@@ -432,6 +432,7 @@ impl Pilot {
         field(&mut form,box_at(a,0.,122.,w-103.,68.),"Adresse IP",&mut f.host,"192.168.1.42",false,t);
         field(&mut form,box_at(a,w-88.,122.,88.,68.),"Port",&mut f.port,"22",false,t);
         field(&mut form,box_at(a,0.,205.,w,68.),"Identifiant",&mut f.user,"root",false,t);
+        f.access_button(&mut form,t,box_at(a,w-157.,195.,157.,28.));
         let tabs=box_at(a,0.,284.,w,46.);
         form.painter().rect(tabs,11,t.bg,(1.,t.line),StrokeKind::Inside);
         for (i,key) in [false,true].into_iter().enumerate(){
@@ -469,6 +470,7 @@ impl Pilot {
             let popup=Modal::new(Id::new("help_dialog")).frame(t.panel()).show(ctx,|ui|{
                 ui.set_width(470.);heading(ui,"Connexion au serveur");
                 ui.label("Indiquez l’IP du serveur Linux, le port SSH (22 par défaut) et un compte autorisé à gérer Docker. Préférez une clé privée SSH lorsque le serveur le permet.");
+                ui.label("Connexion directe de root désactivée ? Saisissez votre identifiant habituel et sélectionnez Accès direct pour choisir sudo ou su.");
                 ui.label("Comparez l’empreinte au premier accès avec celle obtenue sur une console de confiance du serveur, par exemple pour une clé Ed25519.");
                 ui.monospace("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub");
                 ui.label("À la connexion, DockPilot transfère un auxiliaire Rust temporaire adapté au processeur du serveur. L’installation permanente du collecteur reste facultative.");
@@ -480,7 +482,7 @@ impl Pilot {
             let m=Modal::new(Id::new("login_error")).frame(t.panel()).show(ctx,|ui|{ui.set_width(400.);heading(ui,"Connexion impossible");ui.label(&f.error);if primary(ui,"Compris"){f.error.clear();}});
             if m.should_close(){f.error.clear();}
         }
-        if show_demo{self.form.password.clear();self.state.demo=Some(Default::default());ctx.request_repaint();}
+        if show_demo{self.form.clear_credentials();self.state.demo=Some(Default::default());ctx.request_repaint();}
         else if login{self.login()}
     });
     }

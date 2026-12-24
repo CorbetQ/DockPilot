@@ -254,11 +254,15 @@ pub(super) fn prepare(info: &Value, cfg: &Config, old: &Config) -> Result<Value>
         h["Memory"] = json!((cfg.memory * MIB as f64).round() as i64);
         h["MemorySwap"] = json!(0);
     }
+    body["Image"] = json!(cfg.image);
+    body["Env"] = json!(cfg.environment);
+    Ok(creation_body(info, body, h))
+}
+
+pub(super) fn creation_body(info: &Value, mut body: Value, h: Value) -> Value {
     if text(&info["Id"]).get(..12) == body["Hostname"].as_str() {
         body["Hostname"] = json!("");
     }
-    body["Image"] = json!(cfg.image);
-    body["Env"] = json!(cfg.environment);
     body["HostConfig"] = h;
     let mut networks = json!({});
     if let Some(entries) = info["NetworkSettings"]["Networks"].as_object() {
@@ -276,7 +280,24 @@ pub(super) fn prepare(info: &Value, cfg: &Config, old: &Config) -> Result<Value>
         }
     }
     body["NetworkingConfig"] = json!({"EndpointsConfig":networks});
-    Ok(body)
+    body
+}
+
+pub(super) fn remove_inherited_defaults(body: &mut Value, defaults: &Value) {
+    for key in [
+        "Cmd",
+        "Entrypoint",
+        "WorkingDir",
+        "Healthcheck",
+        "StopSignal",
+        "User",
+    ] {
+        if body[key] == defaults[key]
+            && let Some(map) = body.as_object_mut()
+        {
+            map.remove(key);
+        }
+    }
 }
 
 fn recreate(info: &Value, cfg: &Config, old: &Config) -> Result<()> {
@@ -301,20 +322,7 @@ fn recreate(info: &Value, cfg: &Config, old: &Config) -> Result<()> {
         let image = text(&info["Image"]);
         let defaults = decode(cli(&["image", "inspect", image])?.as_bytes())?;
         // Drop inherited defaults to let Docker select those of the new image.
-        for key in [
-            "Cmd",
-            "Entrypoint",
-            "WorkingDir",
-            "Healthcheck",
-            "StopSignal",
-            "User",
-        ] {
-            if body[key] == defaults[0]["Config"][key] {
-                if let Some(map) = body.as_object_mut() {
-                    map.remove(key);
-                }
-            }
-        }
+        remove_inherited_defaults(&mut body, &defaults[0]["Config"]);
     }
     // Create before stopping anything. No environment secret is ever part of argv.
     let path = format!("/containers/create?name={name}-new-{}", &cid[..12]);

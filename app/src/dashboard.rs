@@ -359,6 +359,13 @@ impl Pilot {
                     t.text,
                     true,
                 );
+                if self.state.page == Page::Containers {
+                    self.updates_button(
+                        ui,
+                        t,
+                        Rect::from_center_size(top.left_center() + vec2(270., 0.), vec2(175., 38.)),
+                    );
+                }
                 let mut p = top.right_center() - vec2(15., 0.);
                 if self.state.page == Page::Projects {
                     if ui
@@ -390,6 +397,7 @@ impl Pilot {
                 ) || shortcut
                 {
                     self.go(Page::Containers);
+                    self.state.updates.open = false;
                     self.state.focus_search = true;
                 }
                 line(ui, p - vec2(62., 10.), p - vec2(62., -10.), t.line);
@@ -422,7 +430,7 @@ impl Pilot {
                 }
                 let mut u = child(ui, Rect::from_min_max(top.left_bottom(), area.max), "body");
                 ScrollArea::vertical()
-                    .id_salt(self.state.page as u8)
+                    .id_salt((self.state.page as u8, self.state.updates.open))
                     .auto_shrink([false, false])
                     .show(&mut u, |ui| {
                         ui.spacing_mut().item_spacing.y = gap;
@@ -442,6 +450,7 @@ impl Pilot {
                                 self.server_card(ui, t, box_at(r, w - rw, 0., rw, h));
                                 self.table(ui, t, true)
                             }
+                            Page::Containers if self.state.updates.open => self.updates_page(ui, t),
                             Page::Containers => self.table(ui, t, false),
                             Page::Projects => self.projects(ui, t),
                             Page::Performance => self.performance(ui, t),
@@ -1410,6 +1419,8 @@ impl Pilot {
         }
     }
     fn settings(&mut self, ui: &mut Ui, t: Theme) -> bool {
+        #[cfg(target_os = "android")]
+        self.notification_settings(ui, t);
         let mut logout = false;
         let info = &self.state.inv;
         t.panel().show(ui, |ui| {
@@ -1439,6 +1450,15 @@ impl Pilot {
                     } else {
                         self.form.port.clone()
                     },
+                ),
+                (
+                    "Droits",
+                    if self.demo() {
+                        "Simulation"
+                    } else {
+                        self.form.access.label()
+                    }
+                    .into(),
                 ),
                 ("Docker Engine", s(&info["engine"]).to_string()),
                 ("Docker Compose", s(&info["compose"]).to_string()),

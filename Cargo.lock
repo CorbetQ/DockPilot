@@ -85,6 +85,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
 name = "android-activity"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1015,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -1038,11 +1044,12 @@ dependencies = [
  "vt100",
  "wgpu",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
 name = "dockpilot-agent"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "fs2",
@@ -1054,6 +1061,13 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "dockpilot-android-bridge"
+version = "2.2.0"
+dependencies = [
+ "ristretto_classfile",
 ]
 
 [[package]]
@@ -1884,6 +1898,11 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "hashlink"
@@ -3595,6 +3614,21 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ristretto_classfile"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "453f1302d3c6f458a50b4c0c2129d26b55be0875185a1865bc22f76536593610"
+dependencies = [
+ "ahash",
+ "bitflags 2.13.2",
+ "byteorder",
+ "getrandom 0.4.4",
+ "hashbrown 0.17.2",
+ "indexmap",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ image = { version = "0.25", default-features = false, features=["png"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "key-ecdsa", "key-rsa", "key-encryption"] }
 tokio = { version="1", features=["rt-multi-thread","macros","sync","time","fs","io-util","net"] }
 anyhow = "1"
+zeroize = "1"
 regex = "1"
 tempfile = "3"
 serde = {version="1", features=["derive"]}

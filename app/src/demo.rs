@@ -107,6 +107,7 @@ pub struct Demo {
     configs: BTreeMap<String, Value>,
     volumes: BTreeSet<String>,
     installed: bool,
+    updated: BTreeSet<String>,
     next: u64,
 }
 
@@ -145,6 +146,7 @@ impl Default for Demo {
             files,
             configs: BTreeMap::new(),
             installed: true,
+            updated: Default::default(),
             next: MEMBERS.len() as u64 + 1,
         }
     }
@@ -411,9 +413,49 @@ impl Demo {
         }
     }
 
+    fn image_status(&self, id: &str) -> Result<Value> {
+        let c = self
+            .containers
+            .iter()
+            .find(|c| c["id"] == id)
+            .context("Conteneur introuvable.")?;
+        let available = matches!(c["name"].as_str(), Some("nginx-proxy" | "portainer"))
+            && !self.updated.contains(id);
+        let target = format!("sha256:ca85b2{:0<58}", id.trim_start_matches('0'));
+        let current = if available {
+            format!("sha256:12da79{:a<58}", id.trim_start_matches('0'))
+        } else {
+            target.clone()
+        };
+        Ok(
+            json!({"id":id,"image":c["image"],"status":if available{"available"}else{"current"},"current":current,"target":target}),
+        )
+    }
     pub fn call(&mut self, op: &str, p: &Value) -> Result<Value> {
         let now = Local::now().timestamp_millis();
         match op {
+            "checkUpdates" => {
+                let entries = p["ids"]
+                    .as_array()
+                    .context("Liste manquante.")?
+                    .iter()
+                    .map(|id| self.image_status(id.as_str().unwrap_or_default()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"updates":entries}))
+            }
+            "updateContainer" => {
+                let id = p["id"].as_str().context("Conteneur manquant.")?;
+                let r = self.image_status(id)?;
+                ensure!(
+                    p["confirm"] == id
+                        && r["status"] == "available"
+                        && p["target"] == r["target"]
+                        && p["current"] == r["current"],
+                    "Vérifiez de nouveau l’image."
+                );
+                self.updated.insert(id.to_owned());
+                Ok(json!("Démo · déploiement simulé avec succès."))
+            }
             "live" => Ok(self.sample(now, None)),
             "history" => {
                 if !self.installed {

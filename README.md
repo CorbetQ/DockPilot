@@ -1,4 +1,4 @@
-# DockPilot 2.1 pour Windows et Android ARM64
+# DockPilot 2.2 pour Windows et Android ARM64
 
 DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Explorer la démo** permet de découvrir les commandes sans serveur.
 
@@ -88,6 +88,21 @@ docker compose version
 
 Docker reste sur le serveur. Seul le port SSH est nécessaire à l’administration. Une interface web de service doit aussi être accessible depuis le navigateur de l’appareil. Gardez le socket Docker privé. Un accès à ce socket permet de prendre un contrôle très étendu sur le serveur.
 
+### Utiliser un compte standard puis passer root
+
+Si le serveur interdit la connexion SSH directe de root, saisissez l’identifiant SSH du **compte standard**. À droite d’**Identifiant**, ouvrez **Accès direct** et choisissez une méthode autorisée par le serveur. Le mode choisi reste valable pour cette session.
+
+| Choix | Identifiant et secret |
+| --- | --- |
+| Garder les droits du compte SSH | Le compte gère déjà Docker, ou vous vous connectez directement en tant que root. |
+| Passer root avec sudo | Par défaut, DockPilot réutilise le mot de passe du compte SSH. Cochez **Mot de passe sudo distinct** si nécessaire. Avec une clé SSH, le mot de passe sudo est toujours demandé séparément. |
+| sudo sans mot de passe | Le compte dispose déjà des autorisations nécessaires avec `sudo -n`. |
+| Passer root avec su - root | Fournissez le mot de passe root dans le second formulaire. |
+
+Après vérification de l’empreinte et authentification SSH, DockPilot demande les droits root avant d’installer son auxiliaire. L’élévation est répétée sur chaque canal de la même connexion. Le mot de passe d’élévation reste en mémoire pendant la session. En cas de refus, l’application cesse les tentatives automatiques. Corrigez la méthode ou les droits avant de vous reconnecter.
+
+Cette option suppose un compte de confiance déjà autorisé à ouvrir un shell root, un répertoire `/root` sûr permettant l’exécution, et `/usr/bin/sudo` ou `/bin/su` selon le choix. Le mode `su` utilise un pseudo-terminal SSH. Les invites interactives supplémentaires comme un second facteur ne sont pas prises en charge pour cette étape. DockPilot ne change ni la configuration de SSH ni les droits du compte.
+
 ### Vérifier l’identité du serveur
 
 1. Entrez son adresse IPv4 ou IPv6, le port SSH (généralement `22`) et l’identifiant autorisé, par défaut `root`.
@@ -100,7 +115,7 @@ ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub
 
 Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Le secret SSH est demandé à chaque nouvelle connexion. DockPilot ne sauvegarde ni mot de passe, ni phrase secrète, ni copie de la clé privée.
 
-À la connexion, DockPilot détecte l’architecture du serveur et transfère `agents/dockpilot-agent-x86_64` ou `agents/dockpilot-agent-aarch64` par SSH dans un répertoire privé `$HOME/.dockpilot-*`. Il y lance l’auxiliaire pour chaque demande. Le nettoyage est prévu à la fermeture de la session ou lorsque le serveur SSH détecte la coupure. Le suivi continu dispose de sa propre installation facultative.
+À la connexion, DockPilot détecte l’architecture du serveur et transfère `agents/dockpilot-agent-x86_64` ou `agents/dockpilot-agent-aarch64` par SSH dans un répertoire privé `$HOME/.dockpilot-*` ou `/root/.dockpilot-*` après élévation. Il y lance l’auxiliaire pour chaque demande. Le nettoyage est prévu à la fermeture de la session ou lorsque le serveur SSH détecte la coupure. Le suivi continu dispose de sa propre installation facultative.
 
 ## Utilisation quotidienne
 
@@ -113,6 +128,32 @@ Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Le s
 Sous Android, les téléchargements et exports vont dans `Android/data/com.corbetq.dockpilot/files/Download`, dossier propre à l’application. Certains gestionnaires de fichiers limitent l’accès à `Android/data`. Si le stockage externe est indisponible, DockPilot utilise son stockage interne.
 
 Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez les exports, les fichiers téléchargés et les configurations YAML. Le téléchargement conserve les octets du fichier original.
+
+### Vérifier et déployer une mise à jour Docker
+
+1. Ouvrez **Conteneurs** (onglet **Services** sur téléphone), puis **Mises à jour**. **Tout vérifier** actualise la liste. Une vérification individuelle est aussi disponible dans la fiche d’un conteneur.
+2. DockPilot interroge le registre de chaque image avec `docker manifest inspect --verbose` depuis le serveur et compare l’image de la plateforme courante au **même tag**. Une vérification seule ne télécharge pas les couches et ne modifie aucun tag local. Pour un registre privé, vérifiez l’authentification Docker du compte effectif, donc celle de root après élévation.
+3. Vérifiez le nom du conteneur, le dépôt et les deux empreintes. **Sauvegardez vos données**, puis choisissez **Mettre à jour** et confirmez avec **Déployer**. Gardez la session ouverte. DockPilot vérifie à nouveau la cible, télécharge l’image puis remplace le conteneur sélectionné avec ses montages, ses réseaux et sa configuration. Le tag local téléchargé pourra être utilisé pour de futures créations de conteneurs.
+4. Si le service fonctionnait, DockPilot vérifie sa stabilité et attend son éventuel contrôle de santé Docker pendant au maximum 75 secondes. En cas d’échec, il tente de restaurer le conteneur précédent. Un conteneur initialement arrêté reste arrêté, sans test de démarrage. Contrôlez les journaux et le bon fonctionnement de l’application.
+
+Une nouvelle image pour `app:2` est détectée si le tag `2` a changé. Pour passer à `app:3`, modifiez la configuration ou le YAML. Les images épinglées par digest, les images locales sans provenance vérifiable et certains services liés ou orchestrés nécessitent une intervention dans le projet d’origine.
+
+Pour un conteneur autonome, l’ancien est conservé à l’arrêt avec un suffixe `-backup-…` et le redémarrage automatique désactivé. Pour Compose, le remplacement cible uniquement le conteneur choisi, sans réappliquer le YAML. L’ancien est supprimé après succès pour éviter un doublon dans le projet. Les volumes sont réutilisés. **Le retour arrière du conteneur ne défait pas les écritures ni les migrations dans les volumes.** Les fichiers écrits hors des montages ne sont pas copiés dans la nouvelle instance.
+
+### Notifications sur Android
+
+Dans **Paramètres** (roue dentée), ouvrez **Notifications Android**. Autorisez les notifications si nécessaire puis touchez **Activer la surveillance**. Une notification persistante indique que le suivi fonctionne. **Envoyer un test** permet de vérifier les autorisations. En démo, **Tester le suivi (30 s)** simule une alerte sans connexion.
+
+Sous **Alertes et seuils**, personnalisez les catégories et les limites. Ces préférences restent sur l’appareil.
+
+| Événement | Déclenchement par défaut |
+| --- | --- |
+| Service indisponible | Deux relevés consécutifs après arrêt ou disparition d’un service actif, ou si Docker le signale en échec de santé ou en boucle de redémarrage. Les conteneurs déjà arrêtés au démarrage du suivi sont ignorés. |
+| Surcharge | Trois relevés consécutifs à 90 % ou plus de processeur, mémoire ou disque, ou à 80 °C si la température est disponible. L’alerte se réarme après une baisse d’au moins cinq points ou degrés sous le seuil. |
+| Mises à jour | Consultation des registres au démarrage puis toutes les six heures. Alerte par nouvelle image, puis résultat d’un déploiement demandé. Aucun déploiement automatique. |
+| Connexion et rétablissement | Trois lectures incomplètes ou perte de la connexion SSH. Les notifications de retour à la normale sont désactivables. |
+
+L’application réalise un relevé toutes les 30 secondes et peut continuer en arrière-plan avec un service Android visible. Les alertes locales peuvent contenir le nom des conteneurs. Elles s’arrêtent avec la session SSH ou la fermeture de l’application et doivent être réactivées à la prochaine connexion. Les restrictions d’énergie et de réseau du téléphone peuvent retarder ou interrompre le suivi. Le collecteur Linux d’historique ne relaie aucune notification vers un appareil déconnecté.
 
 ### Modifier et sauvegarder
 
@@ -215,6 +256,8 @@ DOCKPILOT_MONITOR_TEST_IMAGE=busybox:1.37 cargo test --locked -p dockpilot-agent
 ```
 
 ### Application Android ARM64
+
+Le paquet Rust `dockpilot-android-bridge` génère la classe de service requise par Android. D8 l’intègre au DEX et les rappels du service s’exécutent dans la bibliothèque Rust.
 
 Sur Linux x86_64, installez un JDK, `zip`, le SDK Android avec la plateforme 35, les Build Tools 35.0.0 et le NDK 29.0.14206865. Adaptez les chemins suivants. Le dossier `AGENTS_DIR` doit contenir les deux binaires Linux avant la compilation.
 

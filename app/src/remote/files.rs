@@ -34,7 +34,7 @@ pub(super) fn redact(raw: &str) -> String {
     result
 }
 
-fn quote(s: &str) -> String {
+pub(super) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

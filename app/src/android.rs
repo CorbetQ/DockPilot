@@ -8,6 +8,12 @@ use jni::{
 };
 use std::{cell::RefCell, io::Read, path::PathBuf, sync::OnceLock};
 
+mod notifications;
+pub use notifications::{
+    monitoring_active, notifications_enabled, notify, open_notification_settings,
+    request_notifications, start_monitoring, stop_monitoring,
+};
+
 static FILES: OnceLock<PathBuf> = OnceLock::new();
 static ASSETS: OnceLock<AssetManager> = OnceLock::new();
 thread_local! {
@@ -21,6 +27,7 @@ fn android_main(app: AndroidApp) {
     }
     let _ = ASSETS.set(app.asset_manager());
     ACTIVITY.set(Some(app.clone()));
+    notifications::initialize();
     let options = eframe::NativeOptions {
         android_app: Some(app),
         ..Default::default()
@@ -32,6 +39,7 @@ fn android_main(app: AndroidApp) {
     ) {
         eprintln!("DockPilot initialization failed: {e}");
     }
+    stop_monitoring();
     ACTIVITY.set(None);
 }
 
@@ -93,18 +101,22 @@ pub fn fit_screen(ctx: &egui::Context, input: &mut egui::RawInput) {
 fn on_activity<T>(
     call: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
 ) -> Option<T> {
-    ACTIVITY.with_borrow(|activity| {
-        let app = activity.as_ref()?;
-        // SAFETY: the AndroidApp owns the VM and Activity global reference while
-        // this synchronous callback runs. The cast borrows that reference.
-        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
-        let raw = app.activity_as_ptr() as jni::sys::jobject;
-        vm.attach_current_thread(|env| -> jni::errors::Result<T> {
-            let context = unsafe { env.as_cast_raw::<JObject>(&raw)? };
-            call(env, context.as_ref())
-        })
-        .ok()
+    ACTIVITY.with_borrow(|activity| with_activity(activity.as_ref()?, call))
+}
+
+fn with_activity<T>(
+    app: &AndroidApp,
+    call: impl FnOnce(&mut jni::Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+) -> Option<T> {
+    // SAFETY: AndroidApp owns the VM and the Activity global reference for
+    // the duration of this synchronous call. The cast borrows that reference.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<T> {
+        let context = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        call(env, context.as_ref())
     })
+    .ok()
 }
 
 pub fn open_url(url: &str) -> bool {

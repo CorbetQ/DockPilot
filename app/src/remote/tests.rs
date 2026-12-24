@@ -3,6 +3,7 @@ use russh::{
     keys::{PrivateKey, ssh_key::private::Ed25519Keypair},
     server,
 };
+use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpListener;
 
 #[test]
@@ -27,6 +28,41 @@ fn profile_excludes_credentials_and_cannot_overwrite_changed_key() {
 struct Mock {
     password_seen: Arc<AtomicBool>,
     cleaned: Arc<AtomicBool>,
+    elevated: Arc<AtomicUsize>,
+}
+
+async fn mock_sudo(channel: &mut Channel<server::Msg>, command: &str) -> Result<()> {
+    ensure!(command.contains("/usr/bin/sudo -k"), "missing sudo");
+    ensure!(!command.contains("fixture-password"), "leaked password");
+    if !command.contains("nopass") {
+        channel.extended_data_bytes(1, "[DockPilot-").await?;
+        channel.extended_data_bytes(1, "sudo]").await?;
+        let mut line = Vec::new();
+        while let Some(ChannelMsg::Data { data }) = channel.wait().await {
+            line.extend_from_slice(&data);
+            if line.ends_with(b"\n") {
+                break;
+            }
+        }
+        ensure!(line == b"fixture-password\n", "expected one password");
+        if command.contains("denied") {
+            // Even a server reflecting the secret must not leak it into an error.
+            channel
+                .extended_data_bytes(1, "fixture-password\n[DockPilot-sudo]")
+                .await?;
+            return Ok(());
+        }
+    }
+    channel.data_bytes("\x1eDockPilot-").await?;
+    channel.data_bytes("root\x1f").await?;
+    let mut body = Vec::new();
+    while let Some(ChannelMsg::Data { data }) = channel.wait().await {
+        body.extend_from_slice(&data);
+    }
+    ensure!(body == b"DP\nrequest", "bad payload");
+    channel.data_bytes("done").await?;
+    channel.exit_status(0).await?;
+    Ok(())
 }
 impl server::Handler for Mock {
     type Error = russh::Error;
@@ -52,6 +88,7 @@ impl server::Handler for Mock {
     ) -> Result<(), Self::Error> {
         reply.accept().await;
         let cleanup = self.cleaned.clone();
+        let elevated = self.elevated.clone();
         tokio::spawn(async move {
             let mut input = vec![];
             let mut command = String::new();
@@ -59,6 +96,12 @@ impl server::Handler for Mock {
                 match msg {
                     ChannelMsg::Exec { command: bytes, .. } => {
                         command = String::from_utf8(bytes).unwrap();
+                        if command.contains("mock-sudo") {
+                            elevated.fetch_add(1, Ordering::SeqCst);
+                            let _ = mock_sudo(&mut channel, &command).await;
+                            let _ = channel.close().await;
+                            return;
+                        }
                         if command == GUARD {
                             channel
                                 .data_bytes(".dockpilot-abcdefghij12\n")
@@ -105,12 +148,9 @@ impl server::Handler for Mock {
     }
 }
 
-#[tokio::test]
-async fn local_ssh_lifecycle() -> Result<()> {
+async fn mock_server() -> Result<(Value, Mock)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let temp = tempfile::tempdir()?;
-    let settings_path = temp.path().join("servers.json");
     let args =
         json!({"host":"127.0.0.1","port":port,"user":"foo","method":"password","password":"dummy"});
     let state = Mock::default();
@@ -130,6 +170,53 @@ async fn local_ssh_lifecycle() -> Result<()> {
             });
         }
     });
+    Ok((args, original))
+}
+
+#[tokio::test]
+async fn sudo_waits_for_prompt_and_stops_after_rejection() -> Result<()> {
+    let (mut args, state) = mock_server().await?;
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("servers.json");
+    args["elevation"] = json!("sudo");
+    args["elevationPassword"] = json!("fixture-password");
+    let session = login(args, |_| true, &profile).await?;
+    let call = |cmd| run(&session, cmd, b"request".to_vec(), 32, 3);
+    assert_eq!(call("mock-sudo authorized").await?, b"done");
+    assert_eq!(call("mock-sudo nopass").await?, b"done");
+    let (a, b) = tokio::join!(call("mock-sudo denied"), call("mock-sudo denied"));
+    for result in [a, b] {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("refusé") && !message.contains("fixture-password"));
+    }
+    assert!(session.rejected());
+    assert_eq!(state.elevated.load(Ordering::SeqCst), 3);
+    assert!(!fs::read_to_string(profile)?.contains("fixture-password"));
+    Ok(())
+}
+
+#[test]
+fn validate_elevation_input() {
+    for settings in [
+        json!({"elevation":"su"}),
+        json!({"elevation":"sudo","elevationPassword":"pwd\ncmd"}),
+        json!({"elevation":"su","elevationPassword":"pwd\0cmd"}),
+        json!({"elevation":"invalid"}),
+        json!({"elevation":1}),
+    ] {
+        assert!(Elevation::take(&mut settings.clone()).is_err());
+    }
+    assert!(matches!(
+        Elevation::take(&mut json!({"elevation":"sudo"})),
+        Ok(Some(Elevation::Sudo(_)))
+    ));
+}
+
+#[tokio::test]
+async fn local_ssh_lifecycle() -> Result<()> {
+    let (args, original) = mock_server().await?;
+    let temp = tempfile::tempdir()?;
+    let settings_path = temp.path().join("servers.json");
     let rejected = login(args.clone(), |_| false, &settings_path).await;
     assert!(rejected.is_err());
     assert!(!original.password_seen.load(Ordering::SeqCst));
@@ -151,6 +238,16 @@ async fn local_ssh_lifecycle() -> Result<()> {
     assert_eq!(a?["op"], "live");
     assert_eq!(b?["payload"]["n"], 1);
     let id = "abcdefabcdef";
+    for (op, payload) in [
+        ("checkUpdates", json!({"ids":[id]})),
+        (
+            "updateContainer",
+            json!({"id":id,"current":"before","target":"after","confirm":id}),
+        ),
+    ] {
+        let req = remote.call(op, payload.clone(), emit.clone()).await?;
+        assert_eq!(req, json!({"op":op,"payload":payload}));
+    }
     let dest = temp.path().join("download");
     let fetch = |path: &str| json!({"id":id,"path":path,"destination":dest});
     fs::write(&dest, "preserved")?;
@@ -184,5 +281,74 @@ async fn local_ssh_lifecycle() -> Result<()> {
     );
     remote.close().await;
     assert!(remote.is_closed() && original.cleaned.load(Ordering::SeqCst));
+    Ok(())
+}
+
+// Optional Linux smoke test for a disposable Debian container on loopback.
+// Its sshd has users fixture (sudo), nopass (sudo NOPASSWD); /usr/bin/docker
+// points at /bin/true. Supply their shared temporary SSH password and the separate
+// root password on stdin. The fixture never needs a Docker socket.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "Requires a disposable SSH server on DOCKPILOT_FIXTURE_PORT"]
+async fn elevated_openssh_fixture() -> Result<()> {
+    let port = std::env::var("DOCKPILOT_FIXTURE_PORT")?.parse::<u16>()?;
+    let mut password = String::new();
+    let mut root = String::new();
+    std::io::stdin().read_line(&mut password)?;
+    std::io::stdin().read_line(&mut root)?;
+    let (password, root) = (password.trim_end(), root.trim_end());
+    ensure!(
+        !password.is_empty() && !root.is_empty(),
+        "Missing fixture input"
+    );
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("servers.json");
+    fs::copy(
+        "/bin/cat",
+        temp.path()
+            .join(format!("dockpilot-agent-{}", std::env::consts::ARCH)),
+    )?;
+    for (user, method, secret) in [
+        ("fixture", "sudo", password),
+        ("nopass", "sudo", ""),
+        ("nopass", "sudo", password),
+        ("fixture", "su", root),
+    ] {
+        eprintln!("Testing {method} for {user}");
+        let args = json!({"host":"127.0.0.1","port":port,"user":user,
+            "method":"password","password":password,"elevation":method,"elevationPassword":secret});
+        let ssh = login(args, |_| true, &profile).await?;
+        let root_check = run(&ssh, "id -u && pwd", vec![], 100, 10).await?;
+        ensure!(root_check == b"0\n/root\n", "Unexpected identity or home");
+        let remote = deploy(ssh, temp.path()).await?;
+        let body: Vec<u8> = (0..=255).cycle().take(MIB + 57).collect();
+        let (a, b) = tokio::join!(
+            run(&remote.ssh, &remote.agent, body.clone(), body.len(), 30),
+            run(&remote.ssh, "printf hello", vec![], 32, 15),
+        );
+        ensure!(a? == body && b? == b"hello", "Corrupt concurrent transfer");
+        let mut term = remote
+            .ssh
+            .open(
+                "IFS= read -r line && printf '%s' \"$line\"",
+                Input::Terminal(80, 24),
+            )
+            .await?;
+        term.data_bytes("hello\n").await?;
+        let mut output = vec![];
+        while let Some(msg) = term.wait().await {
+            if let ChannelMsg::Data { data } = msg {
+                output.extend_from_slice(&data);
+            }
+        }
+        ensure!(output == b"hello", "Unexpected terminal output");
+        remote.close().await;
+    }
+    let raw = fs::read_to_string(profile)?;
+    ensure!(
+        !raw.contains(root) && !raw.contains(password),
+        "Secret in saved profile"
+    );
     Ok(())
 }

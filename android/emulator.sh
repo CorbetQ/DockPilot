@@ -37,6 +37,7 @@ adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
 timeout 60 adb install test.apk
+adb shell pm grant com.corbetq.dockpilot android.permission.POST_NOTIFICATIONS
 timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
 # A translated ARM64 first launch can outlast the system's am start -W timeout.
 # The splash screen also has a live process, so wait for the real app window.
@@ -63,3 +64,25 @@ if cmp -s -i "$((size / 4))" -n "$((size / 2))" "$RUNNER_TEMP/login.raw" "$RUNNE
 fi
 adb shell pidof com.corbetq.dockpilot
 adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'
+
+# In the offline demo, exercise the native foreground service and the asynchronous
+# notification after leaving the activity. No SSH account or real server is used.
+adb shell input tap 1000 220
+sleep 2
+adb exec-out screencap -p > settings.png
+adb shell input tap 540 535
+timeout 12 bash -c '
+  until adb shell dumpsys activity services com.corbetq.dockpilot | grep -E "isForeground=true.*foregroundId=9000"; do
+    sleep 1
+  done'
+adb shell input keyevent KEYCODE_HOME
+timeout 15 bash -c '
+  until adb shell cmd notification list | grep -F "|com.corbetq.dockpilot|1|"; do
+    sleep 1
+  done'
+adb shell pidof com.corbetq.dockpilot
+timeout 40 bash -c '
+  while adb shell dumpsys activity services com.corbetq.dockpilot | grep -q "isForeground=true"; do
+    sleep 2
+  done'
+adb shell pidof com.corbetq.dockpilot

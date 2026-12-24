@@ -99,7 +99,14 @@ impl Pilot {
                                         entry(ui, "Port", &mut form.port, "22", false);
                                     });
                                 });
+                                let top_right = ui.available_rect_before_wrap().right_top();
                                 entry(ui, "Identifiant", &mut form.user, "root", false);
+                                let width = (ui.available_width() - 77.).clamp(112., 155.);
+                                form.access_button(
+                                    ui,
+                                    t,
+                                    rect(top_right - vec2(width, 5.), width, 26.),
+                                );
                                 ui.add_space(3.);
                                 let tabs = ui.allocate_space(vec2(ui.available_width(), 46.)).1;
                                 ui.painter()
@@ -231,8 +238,7 @@ impl Pilot {
                     });
             });
         if demo {
-            form.key.clear();
-            form.password.clear();
+            form.clear_credentials();
             self.state.demo = Some(Default::default());
             ctx.request_repaint();
         } else if connect {

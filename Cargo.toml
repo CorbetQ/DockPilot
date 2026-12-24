@@ -1,9 +1,10 @@
 [workspace]
-members = ["agent", "app"]
+members = ["agent", "app", "android/bridge"]
+default-members = ["agent", "app"]
 resolver = "2"
 
 [workspace.package]
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 publish = false
 

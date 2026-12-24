@@ -7,6 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+mod access;
+#[cfg(any(test, target_os = "android"))]
+mod alerts;
 #[cfg(target_os = "android")]
 mod android;
 mod dashboard;
@@ -19,7 +22,10 @@ mod remote;
 #[cfg(test)]
 mod snapshots;
 mod terminal;
+mod updates;
 mod visuals;
+#[cfg(target_os = "android")]
+mod watch;
 use details::Drawer;
 use editor::Editor;
 use visuals::Theme;
@@ -52,6 +58,12 @@ struct Login {
     password: String,
     key: String,
     by_key: bool,
+    access: access::Mode,
+    choose_access: bool,
+    prompt_access: bool,
+    focus_admin: bool,
+    separate_password: bool,
+    admin_password: String,
     show: bool,
     loading: bool,
     error: String,
@@ -141,6 +153,9 @@ struct Session {
     confirm: Option<Confirm>,
     toast: Option<(String, bool, Instant)>,
     terminal_generation: u64,
+    updates: updates::Updates,
+    #[cfg(target_os = "android")]
+    monitor: watch::Monitor,
 }
 struct Pilot {
     rt: Runtime,
@@ -153,7 +168,10 @@ struct Pilot {
     state: Session,
 }
 fn mutating(op: Op) -> bool {
-    matches!(op, "recreate" | "action" | "composeApply" | "collector")
+    matches!(
+        op,
+        "recreate" | "action" | "composeApply" | "collector" | "updateContainer"
+    )
 }
 fn new_bus() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
     mpsc::channel()
@@ -209,15 +227,29 @@ impl Pilot {
             return;
         }
         let f = &mut self.form;
+        if f.access != access::Mode::Direct && matches!(f.user.trim(), "" | "root") {
+            f.error = "Pour passer root après la connexion, indiquez d’abord l’identifiant SSH de votre compte standard.".into();
+            return;
+        }
+        if f.needs_prompt() && f.admin_password.is_empty() {
+            f.prompt_access = true;
+            f.focus_admin = true;
+            return;
+        }
+        let (mode, admin_password) = f.access_parameters();
         #[cfg(target_os = "android")]
         let key = std::mem::take(&mut f.key);
         #[cfg(not(target_os = "android"))]
         let key = f.key.clone();
-        let p = json!({
+        let mut p = json!({
             "host": f.host.trim(), "port": f.port.parse::<u16>().unwrap_or_default(),
             "user": f.user.trim(), "method": if f.by_key {"key"} else {"password"},
-            "keyPath": key, "password": std::mem::take(&mut f.password)
+            "elevation": mode
         });
+        p["keyPath"] = V::String(key);
+        p["password"] = V::String(std::mem::take(&mut f.password));
+        p["elevationPassword"] = V::String(admin_password);
+        f.show = false;
         f.loading = true;
         f.error.clear();
         let tx = self.tx.clone();
@@ -239,6 +271,8 @@ impl Pilot {
         });
     }
     fn logout(&mut self, reason: &str) {
+        #[cfg(target_os = "android")]
+        self.state.monitor.stop(!reason.is_empty());
         if let Some(r) = self.state.remote.take() {
             self.rt.spawn(async move {
                 r.close().await;
@@ -327,6 +361,9 @@ impl Pilot {
             return;
         }
         let st = &mut self.state;
+        if op == "updateContainer" {
+            st.updates.begin_deploy(s(&p["id"]));
+        }
         let seq = st.next;
         st.next += 1;
         st.pending.insert(op, seq);
@@ -356,11 +393,19 @@ impl Pilot {
                 let _ = tx.send(Event::Reply(op, seq, Err("Terminal déconnecté.".into())));
             }
         } else if let Some(remote) = st.remote.clone() {
+            #[cfg(target_os = "android")]
+            let report = if op == "updateContainer" {
+                st.monitor.deployment_report()
+            } else {
+                None
+            };
             self.rt.spawn(async move {
                 let result = remote
                     .call(op, p, Arc::new(|_| {}))
                     .await
                     .map_err(|e| e.to_string());
+                #[cfg(target_os = "android")]
+                watch::deployed(report, result.is_ok());
                 let _ = tx.send(Event::Reply(op, seq, result));
                 ctx.request_repaint();
             });
@@ -372,6 +417,26 @@ impl Pilot {
             return;
         }
         st.pending.remove(op);
+        if op == "checkUpdates" {
+            match result {
+                Ok(v) => st.updates.finish_batch(Ok(v)),
+                Err(ref msg) => st.updates.finish_batch(Err(msg)),
+            };
+            st.updates.reconcile(&st.inv);
+            return;
+        }
+        if op == "updateContainer" {
+            st.polls.remove("inventory");
+            st.pending.remove("inventory");
+            st.polls.remove("storage");
+            st.pending.remove("storage");
+            match &result {
+                Ok(v) => st
+                    .updates
+                    .end_deploy(v.as_str().unwrap_or("Mise à jour terminée."), false),
+                Err(message) => st.updates.end_deploy(message, true),
+            }
+        }
         let mut v = match result {
             Ok(v) => {
                 st.errors.remove(op);
@@ -400,7 +465,14 @@ impl Pilot {
             }
         };
         match op {
-            "inventory" => st.inv = v,
+            "inventory" => {
+                st.updates.reconcile(&v);
+                st.inv = v;
+            }
+            "updateContainer" => {
+                self.close_service();
+                self.notify(v.as_str().unwrap_or("Mise à jour terminée."), false);
+            }
             "live" => {
                 st.base = v
                     .as_object_mut()
@@ -488,6 +560,11 @@ impl Pilot {
         }
     }
     fn tick(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(rows) = self.state.monitor.take_updates() {
+            self.state.updates.merge_monitor(&rows, &self.state.inv);
+        }
+        self.advance_scan();
         self.poll("live", 3, json!({"_baseline":self.state.base}));
         self.poll("inventory", 15, json!({}));
         match self.state.page {
@@ -514,6 +591,7 @@ impl Pilot {
     }
     fn go(&mut self, page: Page) {
         if self.state.page != page {
+            self.state.updates.open = false;
             self.state.source.clear();
             self.new_history();
             self.state.hours = if page == Page::Performance { 24 } else { 1 };
@@ -525,6 +603,7 @@ impl Pilot {
     }
     fn overlays(&mut self, ctx: &Context) {
         let t = Theme::new(self.dark);
+        self.access_dialogs(ctx, t);
         if self.state.drawer.is_some() {
             self.service_ui(ctx, t)
         }
@@ -627,6 +706,8 @@ impl eframe::App for Pilot {
         if let Some((_, tx)) = self.verify.take() {
             let _ = tx.send(false);
         }
+        #[cfg(target_os = "android")]
+        self.state.monitor.stop(false);
         if let Some(remote) = self.state.remote.take() {
             self.rt.block_on(async {
                 let _ = tokio::time::timeout(Duration::from_secs(2), remote.close()).await;

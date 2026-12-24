@@ -15,6 +15,7 @@ mod compose;
 mod standalone;
 #[cfg(test)]
 mod tests;
+mod updates;
 
 const ROOT: &str = "/opt/dockpilot";
 const MIB: usize = 1024 * 1024;
@@ -230,23 +231,23 @@ fn ports(c: &Value) -> Vec<Value> {
         }
     }
     // The list endpoint omits configured mappings on stopped containers.
-    if ports.is_empty() && c["State"] != "running" {
-        if let Ok(info) = inspect(text(&c["Id"])) {
-            if let Some(map) = info["HostConfig"]["PortBindings"].as_object() {
-                for (target, bindings) in map {
-                    let Some((number, protocol)) = target.split_once('/') else {
-                        continue;
-                    };
-                    let Ok(number) = number.parse::<u16>() else {
-                        continue;
-                    };
-                    for binding in items(bindings) {
-                        if let Ok(host) = text(&binding["HostPort"]).parse::<u16>() {
-                            let port = json!({"host":host,"container":number,"protocol":protocol});
-                            if !ports.contains(&port) {
-                                ports.push(port);
-                            }
-                        }
+    if ports.is_empty()
+        && c["State"] != "running"
+        && let Ok(info) = inspect(text(&c["Id"]))
+        && let Some(map) = info["HostConfig"]["PortBindings"].as_object()
+    {
+        for (target, bindings) in map {
+            let Some((number, protocol)) = target.split_once('/') else {
+                continue;
+            };
+            let Ok(number) = number.parse::<u16>() else {
+                continue;
+            };
+            for binding in items(bindings) {
+                if let Ok(host) = text(&binding["HostPort"]).parse::<u16>() {
+                    let port = json!({"host":host,"container":number,"protocol":protocol});
+                    if !ports.contains(&port) {
+                        ports.push(port);
                     }
                 }
             }
@@ -396,6 +397,7 @@ pub fn handle(op: &str, p: &Value) -> Result<Value> {
         "storage" => storage(),
         "action" => action(id, text(&p["action"])),
         "config" | "recreate" => standalone::handle(op, p),
+        "checkUpdates" | "updateContainer" => updates::handle(op, p),
         "composeRead" | "composeApply" => compose::handle(op, p, Path::new(ROOT)),
         _ => bail!("Opération Docker inconnue."),
     }
