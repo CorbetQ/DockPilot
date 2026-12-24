@@ -39,7 +39,7 @@ impl Pilot {
             .frame(Frame::new().fill(t.bg))
             .show(ctx, |ui| {
                 let bounds = ctx.content_rect().shrink2(vec2(16., 0.));
-                let small = bounds.height() < 695.;
+                let small = bounds.height() < 735.;
                 let w = bounds.width().min(456.);
                 let mut view = child(
                     ui,
@@ -75,18 +75,22 @@ impl Pilot {
                             if !self.vault.error.is_empty() {ui.colored_label(t.primary, &self.vault.error);}
                         }
                         if !small && form.access == access::Mode::Direct && !saved {
-                            let banner = ui.allocate_space(vec2(w, 123.)).1;
+                            let compact = bounds.height() < 785.;
+                            let banner = ui.allocate_space(vec2(w, if compact {76.} else {123.})).1;
                             ui.painter().rect_filled(
                                 banner,
                                 17,
                                 if t.dark { rgb(0x1e355c) } else { rgb(0xdeebff) },
                             );
                             let bg = if t.dark { WHITE } else { rgb(0x18386d) };
-                            label(ui, at(banner, 17., 42.), "Votre serveur,", 18., bg, true);
-                            label(ui, at(banner, 17., 66.), "en un coup d’œil.", 18., bg, true);
-                            icon(ui, "LockKeyhole", at(banner, 24., 94.), 14., bg);
-                            label(ui, at(banner, 36., 94.), "SSH chiffré", 12., bg, false);
-                            let width = (w - 163.).min(166.);
+                            let y = if compact {26.} else {42.};
+                            label(ui, at(banner, 17., y), "Votre serveur,", 18., bg, true);
+                            label(ui, at(banner, 17., y + 24.), "en un coup d’œil.", 18., bg, true);
+                            if !compact {
+                                icon(ui, "LockKeyhole", at(banner, 24., 94.), 14., bg);
+                                label(ui, at(banner, 36., 94.), "SSH chiffré", 12., bg, false);
+                            }
+                            let width = (w - 170.).clamp(0.,banner.height()/0.73);
                             art(
                                 ui,
                                 Rect::from_center_size(
@@ -225,13 +229,20 @@ impl Pilot {
                                         ui.checkbox(&mut form.separate_password, "Mot de passe sudo distinct");
                                     }
                                     if form.needs_prompt() {
-                                        let secret = entry(ui, if form.access == access::Mode::Su {"Mot de passe root"} else {"Mot de passe sudo"}, &mut form.admin_password, "", true);
-                                        connect |= secret.lost_focus() && ctx.input(|i|i.key_pressed(Key::Enter));
-                                        #[cfg(target_os = "android")]
-                                        if btn(ui,"Coller") && let Some(password) = android::paste() {
-                                            form.admin_password.zeroize();
-                                            form.admin_password = password;
-                                        }
+                                        ui.label(RichText::new(if form.access == access::Mode::Su {"Mot de passe root"} else {"Mot de passe sudo"}).font(font(13., true)));
+                                        ui.horizontal(|ui|{
+                                            let extra = if cfg!(target_os = "android") {76.} else {0.};
+                                            let secret = ui.add(TextEdit::singleline(&mut form.admin_password)
+                                                .id_salt("elevated-secret").password(true).margin(Margin::symmetric(10,12))
+                                                .desired_width((ui.available_width()-extra-20.).max(60.)));
+                                            if secret.has_focus() {secret.scroll_to_me(None);}
+                                            connect |= secret.lost_focus() && ctx.input(|i|i.key_pressed(Key::Enter));
+                                            #[cfg(target_os = "android")]
+                                            if btn(ui,"Coller") && let Some(password) = android::paste() {
+                                                form.admin_password.zeroize();
+                                                form.admin_password = password;
+                                            }
+                                        });
                                     }
                                 }
                                 #[cfg(target_os = "android")]

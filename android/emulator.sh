@@ -67,33 +67,56 @@ adb shell pidof com.corbetq.dockpilot
 # Compare the middle of both frames, excluding system bars and their clock.
 # Android screencap without -p produces raw pixels with a short header.
 adb exec-out screencap > "$RUNNER_TEMP/login.raw"
-# First display the account pair, then enter the demo via the fixed header.
-adb shell input tap 725 825
+# Pixel cutouts and Android 15 navigation modes change the safe area.
+# Measure the real content and active tab in this 1080 x 2340, 440 dpi AVD.
+read -r top tab < <(python3 - "$RUNNER_TEMP/login.raw" <<'PYTHON'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+w, h = struct.unpack_from("<II", data)
+assert (w, h) == (1080, 2340)
+pixels = data[-w*h*4:]
+def rows(x, color):
+    def matches(offset):
+        return all(abs(a - b) <= 2 for a,b in zip(pixels[offset:offset+3], color))
+    return [y for y in range(h) if matches(4 * (y*w+x))]
+content = rows(5, (246,248,252))
+active = rows(145, (236,242,255))
+assert content[0] >= 40 and content[-1] < h-20, "No reserved area for system bars"
+assert len(active) > 40, "Account selector not found"
+print(content[0], active[len(active)//2])
+PYTHON
+)
+header=$((top + 82))
+adb shell input tap 725 "$tab"
 sleep 2
 adb exec-out screencap -p > standard-root.png
-adb shell input tap 810 158
+adb exec-out screencap > "$RUNNER_TEMP/standard.raw"
+adb shell input tap 810 "$header"
 sleep 3
 adb exec-out screencap -p > dashboard.png
 adb exec-out screencap > "$RUNNER_TEMP/dashboard.raw"
 size=$(stat -c %s "$RUNNER_TEMP/login.raw")
 test "$size" -gt 1000000
 test "$size" -eq "$(stat -c %s "$RUNNER_TEMP/dashboard.raw")"
-if cmp -s -i "$((size / 4))" -n "$((size / 2))" "$RUNNER_TEMP/login.raw" "$RUNNER_TEMP/dashboard.raw"; then
-  echo "L’écran n’a pas changé après le lancement de la démo." >&2
-  exit 1
-fi
+for pair in "login standard" "standard dashboard"; do
+  read -r before after <<< "$pair"
+  if cmp -s -i "$((size / 4))" -n "$((size / 2))" "$RUNNER_TEMP/$before.raw" "$RUNNER_TEMP/$after.raw"; then
+    echo "Aucun changement entre $before et $after." >&2
+    exit 1
+  fi
+done
 adb shell pidof com.corbetq.dockpilot
 adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'
 
 # In the offline demo, exercise the native foreground service and the asynchronous
 # notification after leaving the activity. No SSH account or real server is used.
-adb shell input tap 880 158
+adb shell input tap 880 "$header"
 sleep 1
 adb exec-out screencap -p > dark-dashboard.png
-adb shell input tap 1000 158
+adb shell input tap 1000 "$header"
 sleep 2
 adb exec-out screencap -p > settings.png
-adb shell input tap 540 535
+adb shell input tap 540 "$((top + 414))"
 timeout 12 bash -c '
   until adb shell dumpsys activity services com.corbetq.dockpilot | grep -E "isForeground=true.*foregroundId=9000"; do
     sleep 1
