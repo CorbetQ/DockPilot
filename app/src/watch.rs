@@ -64,16 +64,19 @@ async fn health(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rules = Rules::default();
     // Remember the services present when monitoring was enabled.
-    rules.sample(&prefs.borrow(), Some(&initial), Some(&V::Null));
+    rules.remember_running(&initial);
+    drop(initial);
     loop {
         ticks.tick().await;
         if stopped.load(Ordering::SeqCst) {
             return;
         }
-        let (inv, mut live) = tokio::join!(
-            read(remote, "inventory", json!({})),
-            read(remote, "live", json!({"_baseline":baseline}))
-        );
+        let mut sample = read(remote, "alertSnapshot", json!({"_baseline":baseline}))
+            .await
+            .unwrap_or_default();
+        let mut take = |key: &str| sample.get_mut(key).filter(|v| v.is_object()).map(V::take);
+        let inv = take("inventory");
+        let mut live = take("live");
         if stopped.load(Ordering::SeqCst) {
             return;
         }

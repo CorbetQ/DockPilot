@@ -90,6 +90,14 @@ fn percent(live: &V, key: &str, total: &str) -> Option<f64> {
     Some(live[key].as_f64()? * 100. / total)
 }
 impl Rules {
+    pub fn remember_running(&mut self, inv: &V) {
+        for c in arr(&inv["containers"]) {
+            let name = s(&c["name"]);
+            if !name.is_empty() && c["state"] == "running" && c["health"] != "unhealthy" {
+                self.known.entry(name.to_owned()).or_default();
+            }
+        }
+    }
     pub fn sample(&mut self, prefs: &Preferences, inv: Option<&V>, live: Option<&V>) -> Vec<Alert> {
         let mut alerts = Vec::new();
         let unavailable = inv.is_none() || live.is_none();
@@ -122,7 +130,7 @@ impl Rules {
                 }
                 let online = c["state"] == "running" && c["health"] != "unhealthy";
                 // Do not warn about intentionally stopped containers already present at login.
-                if online || c["health"] == "unhealthy" || c["state"] == "restarting" {
+                if c["state"] == "running" || c["state"] == "restarting" {
                     self.known.entry(name.to_owned()).or_default();
                 }
                 if online {
@@ -284,6 +292,49 @@ mod tests {
         }
         assert_eq!(rules.sample(&p, None, None)[0].id, 10);
         assert!(rules.sample(&p, None, None).is_empty());
+    }
+    #[test]
+    fn stopped_services_and_initial_state_do_not_trigger_premature_alerts() {
+        let mut rules = Rules::default();
+        let initial = json!({"containers":[
+            {"name":"db","state":"running"},
+            {"name":"idle","state":"exited","health":"unhealthy"},
+            {"name":"proxy","state":"restarting"}
+        ]});
+        let prefs = Preferences::default();
+        rules.remember_running(&initial);
+        let mut tick = |inv: &V| rules.sample(&prefs, Some(inv), Some(&V::Null));
+        let next = json!({"containers":[initial["containers"][1],initial["containers"][2]]});
+        assert!(tick(&next).is_empty());
+        let lost = tick(&next);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].body, "db, proxy");
+        assert!(tick(&next).is_empty());
+    }
+    #[test]
+    fn custom_thresholds_and_categories_ignore_missing_sensors() {
+        let mut rules = Rules::default();
+        let mut prefs = Preferences {
+            limits: [99, 80, 95, 72],
+            recoveries: false,
+            ..Default::default()
+        };
+        let live = json!({"ram":8,"ramTotal":10,"disk":950,"diskTotal":1000,"temp":72,"cpu":90});
+        let inv = json!({"containers":[]});
+        for _ in 0..2 {
+            assert!(rules.sample(&prefs, Some(&inv), Some(&live)).is_empty());
+        }
+        let warnings = rules.sample(&prefs, Some(&inv), Some(&live));
+        assert_eq!(
+            warnings.iter().map(|a| a.id).collect::<Vec<_>>(),
+            [21, 22, 23]
+        );
+        let ok = json!({"ram":1,"ramTotal":10,"disk":0,"diskTotal":0,"temp":null});
+        assert!(rules.sample(&prefs, Some(&inv), Some(&ok)).is_empty());
+        prefs.resources = false;
+        for _ in 0..4 {
+            assert!(rules.sample(&prefs, Some(&inv), Some(&live)).is_empty());
+        }
     }
     #[test]
     fn one_notification_per_new_digest() {

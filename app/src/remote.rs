@@ -565,12 +565,12 @@ impl Remote {
             }
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
             | "composeApply" | "history" | "live" | "collector" | "checkUpdates"
-            | "updateContainer" => {
+            | "alertSnapshot" | "updateContainer" => {
                 let seconds = match op {
                     "composeApply" | "recreate" => 900,
                     "checkUpdates" => 110,
                     "updateContainer" => 900,
-                    "live" => 20,
+                    "live" | "alertSnapshot" => 20,
                     _ => 120,
                 };
                 let input = serde_json::to_vec(&json!({"op":op,"payload":p}))?;

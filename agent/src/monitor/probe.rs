@@ -120,7 +120,7 @@ fn disk_io() -> Option<(u64, u64)> {
     bytes
 }
 
-fn host() -> Result<Value> {
+pub(super) fn host() -> Result<Value> {
     let uptime = fs::read_to_string("/proc/uptime")?
         .split_whitespace()
         .next()

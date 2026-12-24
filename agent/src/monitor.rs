@@ -70,19 +70,33 @@ fn measure(raw: &Value, previous: &Value, max_interval: f64) -> Value {
     samples
 }
 
+fn live_sample(raw: Value, previous: &Value, max_interval: f64) -> Result<Value> {
+    let mut points = measure(&raw, previous, max_interval);
+    let mut result = points
+        .as_object_mut()
+        .and_then(|map| map.remove(""))
+        .context("Relevé de l’hôte absent.")?;
+    result["containers"] = points;
+    result["_baseline"] = raw;
+    Ok(result)
+}
+
+// Allow scheduling and network jitter between 30 s polls, but reject missed samples.
+const ALERT_INTERVAL_LIMIT: f64 = 45.;
+pub(super) fn alert_sample(p: &Value) -> Result<Value> {
+    live_sample(
+        json!({"":probe::host()?}),
+        &p["_baseline"],
+        ALERT_INTERVAL_LIMIT,
+    )
+}
+
 pub fn handle(op: &str, p: &Value) -> Result<Value> {
     let paths = service::Paths::system();
     match op {
         "live" => {
             let raw = probe::snapshot()?;
-            let mut points = measure(&raw, &p["_baseline"], 30.);
-            let mut result = points
-                .as_object_mut()
-                .and_then(|map| map.remove(""))
-                .context("Relevé de l’hôte absent.")?;
-            result["containers"] = points;
-            result["_baseline"] = raw;
-            Ok(result)
+            live_sample(raw, &p["_baseline"], 30.)
         }
         "history" => {
             let hours = p["hours"].as_f64().unwrap_or_default();

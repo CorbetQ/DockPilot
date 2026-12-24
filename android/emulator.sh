@@ -26,23 +26,39 @@ keytool -genkeypair -keystore test.p12 -alias emulator -keyalg RSA -validity 2 \
 "$tools/apksigner" sign --ks test.p12 --ks-pass pass:android --out test.apk unsigned.apk
 emulator -avd DockPilotTest -port 5554 -no-window -gpu swiftshader -no-audio -no-snapshot -no-boot-anim -no-metrics -camera-back none > emulator.log 2>&1 &
 emu=$!
-trap 'if [[ $? != 0 ]]; then tail -60 emulator.log; timeout 10 adb logcat -d -t 120 || true; fi; kill "$emu" || true' EXIT
+finish_emulator() {
+  result=$?
+  if ((result != 0)); then
+    tail -30 emulator.log
+    timeout 10 adb shell dumpsys window | grep -E 'mCurrentFocus=|mFocusedApp=' || true
+    timeout 10 adb logcat -d -b crash | tail -90 || true
+    timeout 10 adb logcat -d | grep -Ei 'dockpilot|AndroidRuntime|nativeactivity|panicked|ANR in' | tail -100 || true
+    timeout 10 adb exec-out screencap -p > failure.png || true
+  fi
+  kill "$emu" || true
+  exit "$result"
+}
+trap finish_emulator EXIT
 sleep 10
 tail -30 emulator.log
 kill -0 "$emu"
 timeout 70 adb wait-for-device
 timeout 140 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]]; do sleep 2; done'
 adb shell getprop ro.product.cpu.abilist
+adb shell svc power stayon true
 adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
 timeout 60 adb install test.apk
 adb shell pm grant com.corbetq.dockpilot android.permission.POST_NOTIFICATIONS
+adb shell wm dismiss-keyguard
+adb logcat -c
 timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
 # A translated ARM64 first launch can outlast the system's am start -W timeout.
 # The splash screen also has a live process, so wait for the real app window.
-timeout 90 bash -c '
+timeout 115 bash -c '
   until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
+    if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi
     sleep 2
   done'
 sleep 5

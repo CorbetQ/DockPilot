@@ -17,6 +17,11 @@ fn dispatch() -> Result<Value> {
     let op = input["op"].as_str().unwrap_or_default();
     let payload = &input["payload"];
     match op {
+        // Keep host alerts available even if Docker is unavailable, and vice versa.
+        "alertSnapshot" => Ok(json!({
+            "live":monitor::alert_sample(payload).ok(),
+            "inventory":docker::service_states().ok()
+        })),
         "live" | "history" | "collector" => monitor::handle(op, payload),
         _ => docker::handle(op, payload),
     }

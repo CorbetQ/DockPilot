@@ -23,6 +23,20 @@ fn raw(i: i64) -> Value {
 }
 
 #[test]
+fn background_samples_allow_jitter_but_reject_missed_intervals() -> Result<()> {
+    let first = raw(0);
+    let mut next = raw(1);
+    next[""]["uptime"] = json!(1031.5);
+    assert_eq!(
+        live_sample(next.clone(), &first, ALERT_INTERVAL_LIMIT)?["cpu"],
+        40.
+    );
+    assert!(live_sample(next, &first, 30.)?["cpu"].is_null());
+    assert!(live_sample(raw(1), &first, ALERT_INTERVAL_LIMIT)?["cpu"].is_null());
+    Ok(())
+}
+
+#[test]
 fn counters_resets_boot_and_gaps() {
     let first = raw(0);
     let next = raw(1);

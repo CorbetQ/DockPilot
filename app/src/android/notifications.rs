@@ -31,7 +31,7 @@ struct Platform {
 }
 static PLATFORM: OnceLock<Platform> = OnceLock::new();
 
-pub(super) fn initialize() {
+fn initialize() {
     if PLATFORM.get().is_some() {
         return;
     }
@@ -189,6 +189,9 @@ fn enabled(env: &mut Env<'_>, app: &Platform) -> Result<bool> {
 }
 
 pub fn notifications_enabled() -> bool {
+    // Defer creating the channels until the user opens notification settings.
+    // Once started, the worker only reads the application-scoped global references.
+    initialize();
     on_app(enabled).unwrap_or(false)
 }
 

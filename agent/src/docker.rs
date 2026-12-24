@@ -256,6 +256,30 @@ fn ports(c: &Value) -> Vec<Value> {
     ports
 }
 
+fn service_state(c: &Value) -> Value {
+    let name = text(&c["Names"][0]).trim_start_matches('/');
+    let mut item = json!({"id":c["Id"], "name":name, "state":c["State"]});
+    let status = text(&c["Status"]);
+    let health = match text(&c["Health"]["Status"]) {
+        "" | "none" if status.contains("(unhealthy)") => "unhealthy",
+        "" | "none" if status.contains("(healthy)") => "healthy",
+        "" | "none" if status.contains("(health: starting)") => "starting",
+        "" | "none" => "",
+        health => health,
+    };
+    if !health.is_empty() {
+        item["health"] = json!(health);
+    }
+    item
+}
+
+// A background sample needs neither Docker stats per container nor Compose files.
+pub(super) fn service_states() -> Result<Value> {
+    let all = engine("GET", "/containers/json?all=1", None, 10)?;
+    let records = all.as_array().context("État des services indisponible.")?;
+    Ok(json!({"containers":records.iter().map(service_state).collect::<Vec<_>>()}))
+}
+
 fn inventory(root: &Path) -> Result<Value> {
     let info = engine("GET", "/info", None, 20)?;
     let all = engine("GET", "/containers/json?all=1", None, 20)?;
@@ -263,24 +287,15 @@ fn inventory(root: &Path) -> Result<Value> {
     let mut projects = BTreeMap::<String, Value>::new();
     let mut containers = Vec::new();
     for c in items(&all) {
-        let name = text(&c["Names"][0]).trim_start_matches('/');
+        let mut item = service_state(c);
         let mounts: Vec<_> = items(&c["Mounts"])
             .iter()
             .filter_map(|m| m["Destination"].as_str())
             .collect();
-        let mut item = json!({"id":c["Id"],"name":name,"image":c["Image"],"state":c["State"],
-            "status":c["Status"],"ports":ports(c),"mounts":mounts});
-        let status = text(&c["Status"]);
-        let health = match text(&c["Health"]["Status"]) {
-            "" | "none" if status.contains("(unhealthy)") => "unhealthy",
-            "" | "none" if status.contains("(healthy)") => "healthy",
-            "" | "none" if status.contains("(health: starting)") => "starting",
-            "" | "none" => "",
-            health => health,
-        };
-        if !health.is_empty() {
-            item["health"] = json!(health);
-        }
+        item["image"] = c["Image"].clone();
+        item["status"] = c["Status"].clone();
+        item["ports"] = json!(ports(c));
+        item["mounts"] = json!(mounts);
         let labels = &c["Labels"];
         let project = text(&labels[PROJECT]);
         if !project.is_empty() {
@@ -288,7 +303,7 @@ fn inventory(root: &Path) -> Result<Value> {
             item["service"] = json!(
                 labels["com.docker.compose.service"]
                     .as_str()
-                    .unwrap_or(name)
+                    .unwrap_or(text(&item["name"]))
             );
             let files: Vec<_> = text(&labels[FILES]).split(',').map(String::from).collect();
             let candidate = if compose::valid_files(project, &files) {

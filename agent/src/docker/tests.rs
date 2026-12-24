@@ -2,6 +2,17 @@ use super::*;
 use std::fs;
 
 #[test]
+fn service_alerts_handle_both_docker_health_formats() {
+    let mut c = json!({"Id":"abc","Names":["/web"],"State":"running","Status":"Up 2 minutes (unhealthy)","Labels":{"secret":"unused"}});
+    assert_eq!(
+        service_state(&c),
+        json!({"id":"abc","name":"web","state":"running","health":"unhealthy"})
+    );
+    c["Health"] = json!({"Status":"healthy"});
+    assert_eq!(service_state(&c)["health"], "healthy");
+}
+
+#[test]
 fn http_decoding_is_bounded_and_hides_engine_errors() {
     let reply=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
     assert_eq!(decode_http(reply).unwrap(), json!({"a":1}));

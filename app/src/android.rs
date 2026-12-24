@@ -27,7 +27,6 @@ fn android_main(app: AndroidApp) {
     }
     let _ = ASSETS.set(app.asset_manager());
     ACTIVITY.set(Some(app.clone()));
-    notifications::initialize();
     let options = eframe::NativeOptions {
         android_app: Some(app),
         ..Default::default()
