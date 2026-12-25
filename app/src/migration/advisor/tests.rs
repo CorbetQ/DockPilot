@@ -131,3 +131,30 @@ fn recognizes_excerpts_from_markdown_guides_and_keeps_shell_commands_manual() {
         assert_eq!(model::classify(line), expected, "{line}");
     }
 }
+
+#[test]
+fn official_sections_keep_examples_together_and_distinguish_backups() {
+    let mut guide = model::Guide::default();
+    for (line, expected) in [
+        ("### PostgreSQL 19", Database),
+        (
+            "If you use an external database, start by backing up your instance before switching to a new Postgres version.",
+            Backup,
+        ),
+        ("```diff", Manual),
+        ("database:", Manual),
+        ("-   image: postgres:14", Manual),
+        ("+   image: postgres:19", Manual),
+        ("# Storage", Manual),
+        ("```", Manual),
+        ("Other considerations", Database),
+        ("### Cache directory", Storage),
+        ("New folder", Storage),
+        ("## Endpoints", Clients),
+        ("### Changes", Clients),
+        ("## Other", Review),
+        ("Unknown paragraph", Review),
+    ] {
+        assert_eq!(guide.read(line), expected, "{line}");
+    }
+}

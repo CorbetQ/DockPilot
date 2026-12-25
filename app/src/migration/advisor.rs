@@ -139,13 +139,22 @@ pub(super) fn analyse(
             tasks.entry(topic).or_default();
         }
     }
-    for (index, (_, _, line)) in procedure.lines(notes).enumerate() {
-        let line = line.trim();
+    let mut offset = 0;
+    for source in &procedure.sources {
+        let mut guide = model::Guide::default();
+        for line in source.text.lines().map(str::trim) {
+            offset += 1;
+            if !line.is_empty() {
+                tasks.entry(guide.read(line)).or_default().push(offset);
+            }
+        }
+    }
+    for (index, line) in notes.lines().map(str::trim).enumerate() {
         if !line.is_empty() {
             tasks
                 .entry(model::classify(line))
                 .or_default()
-                .push(index + 1);
+                .push(offset + index + 1);
         }
     }
     tasks

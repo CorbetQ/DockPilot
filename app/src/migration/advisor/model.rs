@@ -199,3 +199,110 @@ pub(super) fn classify(line: &str) -> Topic {
         topic
     }
 }
+
+/// Markdown from a publisher often contains whole diffs. Keep each block in
+/// order for manual review and use headings to disambiguate short fragments.
+/// No heading can ever defer a prerequisite to the post-deployment checks.
+#[derive(Default)]
+pub(super) struct Guide {
+    fence: Option<char>,
+    sections: Vec<(usize, Topic)>,
+}
+
+impl Guide {
+    pub(super) fn read(&mut self, line: &str) -> Topic {
+        let marker = line.chars().next().filter(|&ch| {
+            matches!(ch, '`' | '~') && line.starts_with(if ch == '~' { "~~~" } else { "```" })
+        });
+        if let Some(ch) = self.fence {
+            if Some(ch) == marker && line.trim_matches(ch).trim().is_empty() {
+                self.fence = None;
+            }
+            return Manual;
+        }
+        if marker.is_some() {
+            self.fence = marker;
+            return Manual;
+        }
+        let title = line.trim_start_matches('#');
+        let depth = line.len() - title.len();
+        if (1..=6).contains(&depth) && title.starts_with(' ') {
+            self.sections.retain(|(n, _)| *n < depth);
+            let topic = section(title).or_else(|| self.sections.last().map(|(_, t)| *t));
+            if let Some(t) = topic {
+                self.sections.push((depth, t));
+            }
+        }
+        let detected = classify(line);
+        if detected == Manual {
+            return Manual;
+        }
+        // A backup followed by a database upgrade in the same paragraph
+        // belongs with the preflight backup checks even if SQL terms dominate.
+        let lower = line.to_lowercase();
+        if [
+            "backing up your",
+            "back up your",
+            "restore the backup",
+            "restoring the backup",
+            "take a backup",
+            "sauvegardez",
+            "sauvegarder votre",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+        {
+            return Backup;
+        }
+        if detected == Review
+            && let Some((_, topic)) = self.sections.last()
+        {
+            return *topic;
+        }
+        detected
+    }
+}
+
+fn section(title: &str) -> Option<Topic> {
+    let title = fold(title);
+    let has = |cues: &[&str]| title.split_ascii_whitespace().any(|w| cues.contains(&w));
+    if has(&["backup", "backups", "restore", "sauvegarde", "restauration"]) {
+        Some(Backup)
+    } else if has(&[
+        "postgres",
+        "postgresql",
+        "database",
+        "databases",
+        "vectorchord",
+        "mysql",
+        "mariadb",
+        "sqlite",
+    ]) {
+        Some(Database)
+    } else if has(&["storage", "cache", "volumes", "stockage"])
+        || title.contains("machine learning")
+    {
+        Some(Storage)
+    } else if has(&[
+        "mobile",
+        "clients",
+        "openapi",
+        "api",
+        "endpoints",
+        "integrations",
+        "dependencies",
+    ]) {
+        Some(Clients)
+    } else if has(&[
+        "config",
+        "configuration",
+        "environment",
+        "variables",
+        "settings",
+        "parametres",
+    ]) {
+        Some(Config)
+    } else {
+        None
+    }
+}
