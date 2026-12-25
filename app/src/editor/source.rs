@@ -59,6 +59,38 @@ struct Level {
     locked: bool,
 }
 
+// Saphyr includes whitespace and any trailing comment in the span of a
+// quoted scalar. Semantic validation alone cannot detect lost comments.
+// Stop at the closing quote, accounting for YAML's two escape conventions.
+fn scalar_length(raw: &str, style: ScalarStyle, decoded: &str) -> Option<usize> {
+    let quote = match style {
+        ScalarStyle::SingleQuoted => b'\'',
+        ScalarStyle::DoubleQuoted => b'"',
+        ScalarStyle::Plain => return raw.starts_with(decoded).then_some(decoded.len()),
+        _ => return None,
+    };
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&quote) {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if quote == b'"' && c == b'\\' {
+            i += 1;
+        } else if c == quote {
+            if quote == b'\'' && bytes.get(i) == Some(&quote) {
+                i += 1;
+            } else {
+                let tail = raw.get(i..)?.trim_start();
+                return (tail.is_empty() || tail.starts_with('#')).then_some(i);
+            }
+        }
+    }
+    None
+}
+
 impl Source {
     // Limit both parsing work and index size on small devices. All unindexed
     // values remain accessible in the source editor.
@@ -136,14 +168,17 @@ impl Source {
                         locked,
                     });
                 }
-                Event::Scalar(_, style, 0, None)
+                Event::Scalar(decoded, style, 0, None)
                     if !locked
                         && !matches!(style, ScalarStyle::Folded | ScalarStyle::Literal)
                         && span.start.line() == span.end.line() =>
                 {
                     let range = offset(span.start)?..offset(span.end)?;
-                    if !range.is_empty() && input.get(range.clone()).is_some() {
-                        source.scalars.insert(path, range);
+                    if let Some(raw) = input.get(range.clone())
+                        && let Some(n) = scalar_length(raw, style, &decoded)
+                        && n > 0
+                    {
+                        source.scalars.insert(path, range.start..range.start + n);
                     }
                 }
                 _ => {}
@@ -312,6 +347,26 @@ mod tests {
                 .insert(doc, &data, &key, None, Yaml::String("443:443".into()))
                 .unwrap();
             assert!(next.contains("# base") && next.contains("'80:80'"));
+        }
+    }
+
+    #[test]
+    fn quoted_values_keep_inline_comments_whitespace_and_escape_sequences() {
+        for (old, new) in [
+            (r#""8080""#, r#""8088""#),
+            (r#""a\\""#, r#""8088""#),
+            (r##""a\"#b""##, r#""8088""#),
+            ("'L''Haÿ #1'", "'8088'"),
+        ] {
+            let input = format!(
+                "services:\n  web:\n    ports:\n      - target: 80\n        published: {old}  # accès 'public' \"web\"\n        protocol: tcp\n"
+            );
+            let data = serde_yaml::from_str(&input).unwrap();
+            let src = Source::read(&input).unwrap();
+            let mut field = path(&["services", "web", "ports"]);
+            field.extend([Part::Index(0), "published".into()]);
+            let next = src.replace(&input, &data, &field, "8088".into()).unwrap();
+            assert_eq!(next, input.replacen(old, new, 1));
         }
     }
 
