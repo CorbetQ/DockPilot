@@ -21,6 +21,7 @@ impl Step {
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         };
         if entry["status"] != "available"
+            || migration::needs_migration(c)
             || entry["id"] != c["id"]
             || s(&c["id"]).is_empty()
             || s(&entry["image"]).is_empty()

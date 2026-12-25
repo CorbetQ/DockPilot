@@ -98,7 +98,7 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
         user: "root".into(),
         ..Default::default()
     };
-    app.dark = false;
+    app.dark = name.contains("migration");
     visuals::style(&ctx, app.dark);
     if demo {
         app.state.demo = Some(Default::default());
@@ -113,6 +113,16 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
                 .clone();
             app.open_editor(Some(&project));
             app.process();
+        }
+        if name.contains("migration") {
+            app.go(super::Page::Containers);
+            app.state.updates.open = true;
+            app.call("inventory", serde_json::json!({}));
+            app.process();
+            assert!(app.start_migration("media", "immich"));
+            if name.contains("plan") {
+                app.preview_migration_demo();
+            }
         }
         if name.contains("updates") {
             app.go(super::Page::Containers);
@@ -289,4 +299,13 @@ fn desktop_navigation() {
     assert!(app.state.errors.is_empty(), "{:?}", app.state.errors);
     click(&mut app, 1300., 44.);
     assert!(app.state.editor.is_some());
+}
+
+#[test]
+#[ignore = "Creates migration previews"]
+fn migration_snapshots() {
+    capture("android-migration.png", true, 390, 844);
+    capture("android-migration-plan.png", true, 390, 844);
+    capture("android-migration-small.png", true, 320, 640);
+    capture("desktop-migration-plan.png", true, WIDTH, HEIGHT);
 }

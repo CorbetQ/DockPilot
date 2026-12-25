@@ -19,6 +19,7 @@ mod dashboard;
 mod demo;
 mod details;
 mod editor;
+mod migration;
 mod mobile;
 mod phone_login;
 mod remote;
@@ -164,6 +165,7 @@ struct Session {
     toast: Option<(String, bool, Instant)>,
     terminal_generation: u64,
     updates: updates::Updates,
+    migration: Option<migration::Migration>,
     #[cfg(target_os = "android")]
     monitor: watch::Monitor,
 }
@@ -182,7 +184,13 @@ struct Pilot {
 fn mutating(op: Op) -> bool {
     matches!(
         op,
-        "recreate" | "action" | "composeApply" | "collector" | "updateContainer" | "sshRootSet"
+        "recreate"
+            | "action"
+            | "composeApply"
+            | "composeMigrate"
+            | "collector"
+            | "updateContainer"
+            | "sshRootSet"
     )
 }
 fn new_bus() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
@@ -436,11 +444,12 @@ impl Pilot {
             }
         } else if let Some(remote) = st.remote.clone() {
             #[cfg(target_os = "android")]
-            let report = if op == "updateContainer" {
-                st.monitor.deployment_report()
-            } else {
-                None
-            };
+            let report =
+                if op == "updateContainer" || (op == "composeMigrate" && p["action"] == "apply") {
+                    st.monitor.deployment_report()
+                } else {
+                    None
+                };
             self.rt.spawn(async move {
                 let result = remote
                     .call(op, p, Arc::new(|_| {}))
@@ -459,6 +468,19 @@ impl Pilot {
             return;
         }
         st.pending.remove(op);
+        if op == "composeMigrate" {
+            if let Some(migration) = &mut st.migration {
+                let applying = migration.applying();
+                migration.received(result);
+                if applying {
+                    for key in ["inventory", "storage"] {
+                        st.pending.remove(key);
+                        st.polls.remove(key);
+                    }
+                }
+            }
+            return;
+        }
         if op == "checkUpdates" {
             match result {
                 Ok(v) => st.updates.finish_batch(Ok(v)),
@@ -667,6 +689,9 @@ impl Pilot {
         }
         if self.state.editor.is_some() {
             self.editor_ui(ctx, t)
+        }
+        if self.state.migration.is_some() {
+            self.migration_ui(ctx, t);
         }
         let max_width = (ctx.content_rect().width() - 60.).max(180.);
         let max_height = (ctx.content_rect().height() - 60.).max(120.);

@@ -592,10 +592,13 @@ impl Remote {
                 Ok(Value::Null)
             }
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
-            | "composeApply" | "history" | "live" | "collector" | "checkUpdates"
-            | "alertSnapshot" | "updateContainer" | "sshRootStatus" | "sshRootSet" => {
+            | "composeApply" | "composeMigrate" | "history" | "live" | "collector"
+            | "checkUpdates" | "alertSnapshot" | "updateContainer" | "sshRootStatus"
+            | "sshRootSet" => {
                 let seconds = match op {
                     "composeApply" | "recreate" => 900,
+                    "composeMigrate" if p["action"] == "preview" => 240,
+                    "composeMigrate" => 1800,
                     "checkUpdates" => 110,
                     "sshRootSet" => 150,
                     "updateContainer" => 900,

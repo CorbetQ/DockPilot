@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -1056,13 +1056,15 @@ dependencies = [
 
 [[package]]
 name = "dockpilot-agent"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "fs2",
  "libc",
  "regex",
  "rusqlite",
+ "saphyr-parser",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1072,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot-android-bridge"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "ristretto_classfile",
 ]

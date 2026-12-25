@@ -227,7 +227,7 @@ impl Pilot {
         } else {
             match s(&r["status"]) {
                 "available" => ("Mise à jour disponible", t.primary),
-                "current" => ("À jour", t.green),
+                "current" => ("À jour pour ce tag", t.green),
                 "pinned" => ("Image figée", t.muted),
                 "unsupported" => ("Contrôle indisponible", t.muted),
                 "error" => ("Vérification impossible", error_color(t)),
@@ -284,7 +284,7 @@ impl Pilot {
         }
         let available = Step::checked(c, r).is_some();
         let unchecked = r.is_null();
-        let compose = if on_page && Filter::of(r) == Filter::Skipped {
+        let compose = if !s(&c["project"]).is_empty() {
             arr(&self.state.inv["projects"])
                 .iter()
                 .find(|p| p["name"] == c["project"] && !arr(&p["files"]).is_empty())
@@ -292,10 +292,23 @@ impl Pilot {
         } else {
             None
         };
+        let skipped = on_page && Filter::of(r) == Filter::Skipped;
+        let migrate = compose.is_some() && !s(&c["service"]).is_empty();
+        let immich = migration::immich_image(s(&c["image"]));
+        if migrate && immich {
+            ui.label(
+                RichText::new("Migration Immich v4 · serveur et machine learning")
+                    .color(t.primary)
+                    .small(),
+            );
+        }
         let picked = on_page && u.picked(id);
         let n = u.selection.len();
         ui.add_enabled_ui(!self.busy() && !u.occupied(), |ui| {
             ui.horizontal_wrapped(|ui| {
+                if migrate && immich && primary(ui, "Migrer Immich") {
+                    self.start_migration(s(&c["project"]), s(&c["service"]));
+                }
                 if picked {
                     if primary(ui, &format!("Revoir ({n})")) {
                         self.ask_selection();
@@ -303,7 +316,11 @@ impl Pilot {
                 } else if available && primary(ui, "Mettre à jour") {
                     self.ask_update(c);
                 }
-                if let Some(project) = compose
+                if migrate && !immich && btn(ui, "Changer de version") {
+                    self.start_migration(s(&c["project"]), s(&c["service"]));
+                }
+                if skipped
+                    && let Some(project) = compose
                     && btn(ui, "Ouvrir Compose")
                 {
                     self.open_editor(Some(&project));

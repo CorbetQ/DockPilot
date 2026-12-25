@@ -1,3 +1,5 @@
+mod migration;
+
 use super::*;
 use fs2::FileExt;
 use serde::Deserialize;
@@ -278,7 +280,7 @@ impl Project {
         })
     }
 
-    fn run(&self, name: &str, args: &[&str]) -> Result<String> {
+    fn command(&self, name: &str) -> Command {
         let mut cmd = command();
         cmd.current_dir(&self.cwd)
             .args(["compose", "--project-name", name, "--project-directory"])
@@ -286,6 +288,10 @@ impl Project {
         for path in &self.files {
             cmd.arg("--file").arg(path);
         }
+        cmd
+    }
+
+    fn run(&self, name: &str, args: &[&str]) -> Result<String> {
         let message = match args[0] {
             "config" => {
                 "Configuration Compose invalide. Vérifiez les services, les fichiers et les variables."
@@ -294,7 +300,7 @@ impl Project {
             "up" => "Déploiement interrompu. Vérifiez les services et leurs journaux.",
             _ => "Arrêt incomplet. Vérifiez les services du projet.",
         };
-        execute(cmd.args(args), 420).context(message)
+        execute(self.command(name).args(args), 420).context(message)
     }
 
     fn validate(&self, name: &str, contents: &[String]) -> Result<()> {
@@ -365,6 +371,9 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
         valid_files(name, &req.files),
         "Nom ou chemins Compose invalides."
     );
+    if op == "composeMigrate" {
+        return migration::handle(&req, p, root);
+    }
     let new = req.files.is_empty();
     let action = req.action.as_str();
     if op == "composeRead" {

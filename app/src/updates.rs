@@ -92,7 +92,7 @@ impl Updates {
     fn scanning(&self) -> bool {
         !self.batch.is_empty() || !self.queue.is_empty()
     }
-    fn occupied(&self) -> bool {
+    pub(super) fn occupied(&self) -> bool {
         self.scanning() || self.deploying.is_some() || self.rollout.is_some()
     }
     fn count(&self) -> usize {

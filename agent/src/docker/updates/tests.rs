@@ -662,3 +662,25 @@ fn expired_batch_has_no_budget_for_an_additional_registry_probe() {
         remaining(Instant::now() + Duration::from_secs(3), 26).is_ok_and(|seconds| seconds <= 3)
     );
 }
+
+#[test]
+fn floating_immich_compose_images_require_coordinated_migration() -> Result<()> {
+    let project = json!({"Config":{"Labels":{(PROJECT):"photos"}}});
+    for name in ["immich-server", "immich-machine-learning"] {
+        let image = format!("ghcr.io/immich-app/{name}");
+        for suffix in [
+            "",
+            ":release",
+            ":latest",
+            ":release-cuda",
+            ":latest-openvino",
+        ] {
+            let tag = reference(&format!("{image}{suffix}"))?;
+            assert!(require_safe_tag(&project, &tag).is_err());
+            assert!(require_safe_tag(&Value::Null, &tag).is_ok());
+        }
+        require_safe_tag(&project, &reference(&format!("{image}:v4.0.0"))?)?;
+    }
+    require_safe_tag(&project, &reference("nginx:latest")?)?;
+    Ok(())
+}

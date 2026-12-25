@@ -342,3 +342,65 @@ fn real_compose_preserves_multiple_files_and_working_directory() -> Result<()> {
     f.compose("composeApply", p)?;
     Ok(())
 }
+
+/// Supply a disposable registry containing two inert test images with different
+/// digests, tagged 1.0.0 and 2.0.0. Services in this test never have a network.
+#[test]
+#[ignore = "Requires DOCKPILOT_DOCKER_TEST_IMAGE pointing at a local fixture registry"]
+fn migration_with_registry() -> Result<()> {
+    let f = Fixtures::new()?;
+    ensure!(f.image.starts_with("127.0.0.1:") && f.image.ends_with(":1.0.0"));
+    let file = f.root.path().join("compose.yaml");
+    fs::write(f.root.path().join(".env"), "FIXTURE=hello\n")?;
+    let source = format!(
+        "services:\n  app:\n    env_file: .env\n    image: '{}' # target\n    network_mode: none\n    read_only: true\n    cap_drop: [ALL]\n    stop_grace_period: 1s\n    volumes: [store:/data]\n  sibling:\n    image: {}\n    network_mode: none\n    read_only: true\n    cap_drop: [ALL]\nvolumes:\n  store: {{}}\n",
+        f.image, f.image
+    );
+    fs::write(&file, &source)?;
+    let dir = f.root.path().to_str().unwrap();
+    let compose_cmd = |args: &[&str]| {
+        let mut cmd = command();
+        execute(
+            cmd.current_dir(dir)
+                .args(["compose", "-p", &f.name, "-f", file.to_str().unwrap()])
+                .args(args),
+            30,
+        )
+    };
+    compose_cmd(&["up", "-d", "--pull", "never"])?;
+    let id = |service: &str| compose_cmd(&["ps", "-q", service]).map(|s| s.trim().to_owned());
+    let app = id("app")?;
+    let sibling = id("sibling")?;
+    let volume = inspect(&app)?["Mounts"][0]["Name"].clone();
+    let mut payload =
+        json!({"name":f.name,"files":[file],"service":"app","target":"2.0.0","action":"preview"});
+    let preview = f.compose("composeMigrate", payload.clone())?;
+    assert_eq!(preview["target"], "2.0.0");
+    assert_eq!(fs::read_to_string(&file)?, source);
+    payload["action"] = json!("apply");
+    payload["token"] = preview["token"].clone();
+    payload["confirm"] = json!(f.name);
+    payload["backupConfirmed"] = json!(true);
+    assert!(f.compose("composeMigrate", payload.clone()).is_err());
+    payload["checksConfirmed"] = json!(true);
+    fs::write(&file, format!("{source}# changed\n"))?;
+    let drift = f
+        .compose("composeMigrate", payload.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(drift.contains("changé"), "{drift}");
+    assert_eq!(app, id("app")?);
+    fs::write(&file, &source)?;
+    let response = f.compose("composeMigrate", payload.clone())?;
+    let backup = Path::new(text(&response["backup"]));
+    assert_eq!(fs::read_to_string(backup.join("0.yaml"))?, source);
+    assert_eq!(
+        fs::read_to_string(&file)?,
+        source.replacen(":1.0.0", ":2.0.0", 1)
+    );
+    assert_ne!(id("app")?, app);
+    assert_eq!(inspect(&id("app")?)?["Mounts"][0]["Name"], volume);
+    assert_eq!(id("sibling")?, sibling);
+    assert!(f.compose("composeMigrate", payload).is_err());
+    Ok(())
+}

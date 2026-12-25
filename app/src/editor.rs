@@ -735,6 +735,14 @@ impl Editor {
                         {
                             action = Some("checkProject");
                         }
+                        if !self.fresh
+                            && !self.contents.is_empty()
+                            && !self.dirty()
+                            && !self.guide.editing()
+                            && btn(ui, "Migrer")
+                        {
+                            action = Some("migrateProject");
+                        }
                     });
                 }
                 if self.contents.is_empty() {
@@ -888,7 +896,7 @@ impl Editor {
 
 // TextEdit scrolls when the caret moves. An IME resize can hide a stationary
 // caret too, so reveal it once on resize without fighting subsequent drags.
-fn phone_edit(ui: &mut Ui, editor: TextEdit<'_>, previous: Vec2) -> bool {
+pub(super) fn phone_edit(ui: &mut Ui, editor: TextEdit<'_>, previous: Vec2) -> bool {
     let output = editor
         .desired_width(f32::INFINITY)
         .margin(Margin::symmetric(10, 13))
@@ -994,6 +1002,14 @@ impl Pilot {
             if action == "purge" {
                 q.check = e.name.clone();
             }
+            if action == "update"
+                && arr(&self.state.inv["containers"])
+                    .iter()
+                    .any(|c| c["project"] == e.name && migration::needs_migration(c))
+            {
+                q.description.push_str("\n\nAttention, un tag flottant Immich peut changer de version majeure. Préférez « Migrer » pour choisir la version, vérifier les prérequis et coordonner les services.");
+                q.check = e.name.clone();
+            }
             if matches!(action, "deploy" | "update") {
                 let (summary, diff) = e.changes();
                 if !summary.is_empty() {
@@ -1095,6 +1111,14 @@ impl Pilot {
                         {
                             action = Some("checkProject");
                         }
+                        if !e.fresh
+                            && !e.contents.is_empty()
+                            && !e.dirty()
+                            && !e.guide.editing()
+                            && btn(ui, "Migrer")
+                        {
+                            action = Some("migrateProject");
+                        }
                         if e.dirty() {
                             ui.colored_label(t.muted, "Modifications non déployées");
                         }
@@ -1175,6 +1199,10 @@ impl Pilot {
                 );
             } else {
                 self.state.pending.remove("composeRead");
+                return;
+            }
+        } else if action == Some("migrateProject") && !e.dirty() && !e.fresh {
+            if self.start_migration(&e.name, &e.service) {
                 return;
             }
         } else if action == Some("checkProject") && !e.dirty() && !e.fresh {

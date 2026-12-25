@@ -82,7 +82,7 @@ const MEMBERS: [(&str, &str, &str, u16, u16, f64, u64); 12] = [
     ),
     (
         "immich",
-        "ghcr.io/immich-app/immich-server:release",
+        "ghcr.io/immich-app/immich-server:v3",
         "media",
         2283,
         2283,
@@ -319,6 +319,74 @@ impl Demo {
         Ok(json!("Configuration simulée appliquée."))
     }
 
+    fn migrate(&mut self, p: &Value) -> Result<Value> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let name = p["name"].as_str().context("Projet requis.")?;
+        let service = p["service"].as_str().context("Service requis.")?;
+        let target = p["target"].as_str().context("Version requise.")?;
+        let yaml = self.files.get(name).context("Projet introuvable.")?;
+        let mut doc: Value = serde_yaml::from_str(yaml)?;
+        let current = doc["services"][service]["image"]
+            .as_str()
+            .context("Image introuvable.")?;
+        let immich = crate::migration::immich_image(current);
+        let mut hasher = DefaultHasher::new();
+        (name, service, target, yaml, self.next).hash(&mut hasher);
+        let token = format!("demo-{:016x}", hasher.finish());
+        let mut images = vec![];
+        let mut version = String::new();
+        for (key, spec) in doc["services"]
+            .as_object_mut()
+            .context("Services absents.")?
+        {
+            let from = spec["image"].as_str().unwrap_or_default();
+            if key != service && !(immich && crate::migration::immich_image(from)) {
+                continue;
+            }
+            let (repo, tag) = from
+                .rsplit_once(':')
+                .context("Démo · indiquez un tag dans Compose.")?;
+            ensure!(
+                !matches!(repo, "postgres" | "redis"),
+                "Ce moteur de données requiert une procédure séparée."
+            );
+            ensure!(tag != target, "Cette version est déjà installée.");
+            if key == service {
+                version = tag.to_string();
+            }
+            let to = format!("{repo}:{target}");
+            images.push(json!({"service":key,"from":from,"to":to}));
+            spec["image"] = json!(to);
+        }
+        if p["action"] == "preview" {
+            return Ok(
+                json!({"target":target,"token":token,"immich":immich,"version":version,"images":images,
+                "envChanged":false,"warnings":["Démo · les images et les contrôles sont simulés."],"database":"","cache":false}),
+            );
+        }
+        ensure!(
+            p["action"] == "apply"
+                && p["token"] == token
+                && p["confirm"] == name
+                && p["backupConfirmed"] == true
+                && p["checksConfirmed"] == true,
+            "Démo · vérifiez de nouveau le projet."
+        );
+        self.backups.insert(name.to_owned(), yaml.clone());
+        self.files
+            .insert(name.to_owned(), serde_yaml::to_string(&doc)?);
+        for c in &mut self.containers {
+            if c["project"] == name
+                && let Some(s) = images.iter().find(|r| r["service"] == c["service"])
+            {
+                c["image"] = s["to"].clone();
+                c["id"] = json!(format!("{:012}", self.next));
+                self.next += 1;
+            }
+        }
+        Ok(json!({"message":"Démo · migration simulée. Aucun serveur n’a été modifié."}))
+    }
+
     fn container(&mut self, op: &str, p: &Value, now: i64) -> Result<Value> {
         let id = p["id"].as_str().context("Conteneur manquant.")?;
         let index = self
@@ -503,6 +571,7 @@ impl Demo {
                 Ok(json!({"contents":[text]}))
             }
             "composeApply" => self.compose(p),
+            "composeMigrate" => self.migrate(p),
             "config" | "action" | "recreate" | "logs" | "files" | "preview" => {
                 self.container(op, p, now)
             }

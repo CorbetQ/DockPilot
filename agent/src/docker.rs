@@ -413,7 +413,9 @@ pub fn handle(op: &str, p: &Value) -> Result<Value> {
         "action" => action(id, text(&p["action"])),
         "config" | "recreate" => standalone::handle(op, p),
         "checkUpdates" | "updateContainer" => updates::handle(op, p),
-        "composeRead" | "composeApply" => compose::handle(op, p, Path::new(ROOT)),
+        "composeRead" | "composeApply" | "composeMigrate" => {
+            compose::handle(op, p, Path::new(ROOT))
+        }
         _ => bail!("Opération Docker inconnue."),
     }
 }

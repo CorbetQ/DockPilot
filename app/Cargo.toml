@@ -20,6 +20,7 @@ saphyr-parser = "0.4.1"
 chrono = "0.4"
 vt100 = "0.16"
 similar = "2"
+semver = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"

@@ -20,7 +20,7 @@ fn digest(s: &str) -> bool {
         .is_some_and(|id| id.len() == 64 && valid_id(id))
 }
 
-fn reference(raw: &str) -> Result<String> {
+pub(super) fn reference(raw: &str) -> Result<String> {
     let bad = "Référence de registre Docker non prise en charge.";
     ensure!(
         !raw.is_empty() && raw.len() <= 384 && !digest(raw) && !(raw.len() == 64 && valid_id(raw)),
@@ -76,7 +76,7 @@ fn from_repository(local: &Value, canonical: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Platform {
+pub(super) struct Platform {
     arch: String,
     variant: String,
 }
@@ -104,7 +104,7 @@ impl Platform {
         })
     }
 
-    fn active(info: &Value, local: &Value) -> Result<Self> {
+    pub(super) fn active(info: &Value, local: &Value) -> Result<Self> {
         let mut platform = Self::local(local)?;
         let descriptor = &info["ImageManifestDescriptor"]["platform"];
         // Some Engine versions omit ARM variants from image inspection but
@@ -140,7 +140,18 @@ impl Platform {
                 || self.normalized(&self.variant) == self.normalized(variant))
     }
 
-    fn selector(&self) -> String {
+    pub(super) fn check_download(&self, image: &Value) -> Result<()> {
+        let actual = Self::local(image)?;
+        ensure!(
+            self.arch == actual.arch
+                && (actual.variant.is_empty()
+                    || self.normalized(&self.variant) == self.normalized(&actual.variant)),
+            "La plateforme téléchargée diffère de celle du conteneur."
+        );
+        Ok(())
+    }
+
+    pub(super) fn selector(&self) -> String {
         if self.variant.is_empty() {
             format!("linux/{}", self.arch)
         } else {
@@ -150,13 +161,13 @@ impl Platform {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-struct Target {
-    config: String,
-    manifest: String,
+pub(super) struct Target {
+    pub(super) config: String,
+    pub(super) manifest: String,
 }
 
 impl Target {
-    fn matches(&self, info: &Value, image: &Value) -> bool {
+    pub(super) fn matches(&self, info: &Value, image: &Value) -> bool {
         // With the containerd store Image can denote an index instead of a config.
         if info["Image"] == self.config {
             return true;
@@ -178,6 +189,14 @@ impl Target {
                     .is_some_and(|(_, id)| id == self.manifest)
             })
     }
+}
+
+pub(super) fn resolve_target(
+    reference: &str,
+    platform: &Platform,
+    until: Instant,
+) -> Result<Target> {
+    registry::lookup(reference, platform, until)
 }
 
 fn select(manifest: &Value, platform: &Platform) -> Result<Target> {
@@ -226,7 +245,7 @@ fn remaining(until: Instant, cap: u64) -> Result<u64> {
     Ok(seconds)
 }
 
-fn local_image(id: &str, until: Instant) -> Result<Value> {
+pub(super) fn local_image(id: &str, until: Instant) -> Result<Value> {
     ensure!(digest(id), "Identifiant d’image manquant.");
     let image = engine(
         "GET",
@@ -305,7 +324,7 @@ fn check(id: &str, until: Instant, batch: &registry::Batch) -> Value {
         Err(e) => return result("error", &e.to_string(), ""),
     };
     let mut entry = match batch.lookup(&reference, &platform, || {
-        registry::lookup(&reference, &platform, until)
+        resolve_target(&reference, &platform, until)
     }) {
         Ok(target) => {
             let mut r = if target.matches(&info, &local) {
@@ -373,6 +392,22 @@ fn matches_review(p: &Value, info: &Value) -> bool {
             .is_none_or(|v| v == text(&info["State"]["Status"]))
 }
 
+// Floating Immich tags can cross major releases. Keep checks available
+// but require coordination of the server and machine-learning services.
+fn require_safe_tag(info: &Value, canonical: &str) -> Result<()> {
+    let (repo, tag) = canonical.rsplit_once(':').context(STALE)?;
+    ensure!(
+        text(&info["Config"]["Labels"][PROJECT]).is_empty()
+            || !matches!(
+                repo,
+                "ghcr.io/immich-app/immich-server" | "ghcr.io/immich-app/immich-machine-learning"
+            )
+            || !matches!(tag.split('-').next(), Some("release" | "latest")),
+        "Ce tag Immich peut changer de version majeure. Utilisez la migration guidée du projet Compose."
+    );
+    Ok(())
+}
+
 fn update(p: &Value) -> Result<Value> {
     let (id, current, expected) = (text(&p["id"]), text(&p["current"]), text(&p["target"]));
     ensure!(
@@ -394,6 +429,7 @@ fn update(p: &Value) -> Result<Value> {
     deploy::eligible(&info)?;
     deploy::check_network_users(&info, &engine("GET", "/containers/json?all=1", None, 8)?)?;
     let reference = reference(text(&info["Config"]["Image"]))?;
+    require_safe_tag(&info, &reference)?;
     let tag_key = format!("dockpilot-tag-{:x}", Sha256::digest(reference.as_bytes()));
     let _tag_lock = UnixListener::bind_addr(&SocketAddr::from_abstract_name(tag_key.as_bytes())?)
         .context("Une autre mise à jour utilise déjà ce tag.")?;
@@ -403,7 +439,7 @@ fn update(p: &Value) -> Result<Value> {
         "Aucun digest local ne correspond à ce dépôt."
     );
     let platform = Platform::active(&info, &old)?;
-    let target = registry::lookup(&reference, &platform, until)?;
+    let target = resolve_target(&reference, &platform, until)?;
     ensure!(
         expected == target.config && !target.matches(&info, &old),
         STALE
@@ -424,14 +460,7 @@ fn update(p: &Value) -> Result<Value> {
     let image = &pulled[0];
     let result = (|| {
         ensure!(digest(text(&image["Id"])), STALE);
-        let actual = Platform::local(image)?;
-        ensure!(
-            platform.arch == actual.arch
-                && (actual.variant.is_empty()
-                    || platform.normalized(&platform.variant)
-                        == actual.normalized(&actual.variant)),
-            "La plateforme téléchargée diffère de celle du conteneur."
-        );
+        platform.check_download(image)?;
         deploy::check_network_users(&info, &engine("GET", "/containers/json?all=1", None, 8)?)?;
         deploy::replace(&deploy::Docker, &info, body, &target, image, &platform)
     })();
