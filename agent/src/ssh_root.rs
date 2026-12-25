@@ -70,20 +70,30 @@ trait Host {
     fn validate(&self) -> Result<()>;
     fn effective(&self, user: Option<&str>, peer: Peer) -> Result<Policy>;
     fn reload(&self) -> Result<()>;
+    fn schedule_lease(&self, _token: u64) -> Result<()> {
+        bail!("Retrait automatique indisponible. Aucune exception par mot de passe.")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rule {
     source: IpAddr,
     mode: &'static str,
+    lease: Option<u64>,
 }
 
 impl Rule {
     fn render(self) -> String {
         let mask = if self.source.is_ipv4() { 32 } else { 128 };
+        let policy = match self.lease {
+            // The password grant itself exists only on a volatile filesystem.
+            // If rebooted before the timer fires, the empty include is harmless.
+            Some(token) => format!("Include /run/dockpilot-root-{token}.conf"),
+            None => format!("PermitRootLogin {}", self.mode),
+        };
         format!(
-            "{MARK}\nMatch User root Address {}/{mask}\n    PermitRootLogin {}\n",
-            self.source, self.mode
+            "{MARK}\nMatch User root Address {}/{mask}\n    {policy}\n",
+            self.source
         )
     }
 
@@ -96,9 +106,29 @@ impl Rule {
             .and_then(|(ip, _)| ip.parse().ok())
             .context(UNKNOWN)?;
         ensure!(acceptable(source), UNKNOWN);
+        if let Some(token) = raw
+            .lines()
+            .nth(2)
+            .and_then(|line| line.strip_prefix("    Include /run/dockpilot-root-"))
+            .and_then(|line| line.strip_suffix(".conf"))
+            .and_then(|number| number.parse::<u64>().ok())
+        {
+            let rule = Self {
+                source,
+                mode: "yes",
+                lease: Some(token),
+            };
+            ensure!(rule.render() == raw, UNKNOWN);
+            return Ok(rule);
+        }
+        // Keep v1 indefinite grants removable, never create new ones.
         ["yes", "prohibit-password"]
             .into_iter()
-            .map(|mode| Self { source, mode })
+            .map(|mode| Self {
+                source,
+                mode,
+                lease: None,
+            })
             .find(|rule| rule.render() == raw)
             .context(UNKNOWN)
     }
@@ -305,15 +335,16 @@ impl State {
         let pubkey = self.global.permits("pubkey") && self.source.permits("pubkey");
         let enabled =
             (mode == "yes" && (pubkey || password)) || (mode == "prohibit-password" && pubkey);
-        let target = if password {
-            "yes"
-        } else if pubkey {
-            "prohibit-password"
-        } else {
-            ""
-        };
+        let target = if pubkey { "prohibit-password" } else { "" };
         let managed = self.rule.is_some();
         let scope = self.rule.map(|r| r.source.to_string()).unwrap_or_default();
+        let temporary = self.peer.standard
+            && !managed
+            && mode != "yes"
+            && mode != "forced-commands-only"
+            && password
+            && !self.source.restricted()
+            && !self.global.restricted();
         let (can_enable, message) = if !self.peer.standard {
             (
                 false,
@@ -332,20 +363,15 @@ impl State {
                 false,
                 "Règles d’accès SSH particulières. Gestion manuelle requise.",
             )
-        } else if target.is_empty() {
-            (
-                false,
-                "Aucune méthode simple autorisée. Les exigences d’authentification seront conservées.",
-            )
         } else if mode == "yes" || mode == target {
             (
                 false,
                 "L’accès direct est déjà autorisé par la configuration SSH.",
             )
-        } else if password {
+        } else if target.is_empty() {
             (
-                true,
-                "Le mot de passe doit déjà être valide pour root. Toute connexion depuis cette adresse IP pourra tenter de s’authentifier.",
+                false,
+                "Aucune méthode simple par clé autorisée. Les exigences d’authentification seront conservées.",
             )
         } else {
             (
@@ -366,6 +392,8 @@ impl State {
             "mode":mode,"source":source.to_string(),"scope":scope,"password":password,"pubkey":pubkey,
             "enabled":enabled,"managed":managed,"standardLogin":self.peer.standard,
             "targetMode":if can_enable {target} else {""},
+            "canTemporaryPassword":temporary,
+            "temporary":self.rule.is_some_and(|r|r.lease.is_some()),
             "canEnable":can_enable,"canRestore":managed && self.peer.standard,
             "revision":format!("{:x}",revision.finalize()),"message":message
         }))
@@ -438,27 +466,54 @@ fn manage(
     let enable = payload["enabled"]
         .as_bool()
         .context("Action SSH invalide.")?;
+    let temporary = enable && payload["temporaryPassword"] == true;
     ensure!(
-        payload["confirm"] == if enable { "ENABLE ROOT" } else { "RESTORE" },
+        payload["confirm"]
+            == if temporary {
+                "ENABLE ROOT FOR 15 MIN"
+            } else if enable {
+                "ENABLE ROOT"
+            } else {
+                "RESTORE"
+            },
         "Confirmation SSH requise."
     );
     ensure!(payload["revision"] == status["revision"], STALE);
     ensure!(
-        status[if enable { "canEnable" } else { "canRestore" }] == true,
+        status[if temporary {
+            "canTemporaryPassword"
+        } else if enable {
+            "canEnable"
+        } else {
+            "canRestore"
+        }] == true,
         "Modification SSH indisponible."
     );
-    let mode = if status["targetMode"] == "yes" {
+    let mode = if temporary {
         "yes"
     } else {
         "prohibit-password"
     };
+    let lease = if temporary {
+        // Distinct filenames isolate a new lease from any old pending timer.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        Some(u64::try_from(stamp.as_nanos())?)
+    } else {
+        None
+    };
     let next = enable.then_some(Rule {
         source: peer.source,
         mode,
+        lease,
     });
     let target = next.or(before.rule).context(STALE)?.source;
     let probes = Probes::read(host, peer, target)?;
     ensure!(config.base_hash()? == before.base, STALE);
+    if let Some(token) = lease {
+        // Schedule removal before writing the persistent include. Refuse on
+        // unsupported hosts, even if an administrator confirms the action.
+        host.schedule_lease(token)?;
+    }
     let backup = config.switch(before.rule, next)?;
     let mut attempted = false;
     let change = (|| {

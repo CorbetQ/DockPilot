@@ -443,3 +443,26 @@ fn migration_with_registry() -> Result<()> {
     assert!(f.compose("composeMigrate", payload).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "Docker Compose v2 and a local test image"]
+fn real_compose_detects_failed_service_and_accepts_explicit_job() -> Result<()> {
+    for (duration, code, job) in [("invalid", 1, false), ("0", 0, false), ("0", 0, true)] {
+        let f = Fixtures::new()?;
+        let source = format!(
+            "services:\n  task:\n    image: {}\n    command: ['/bin/sleep', '{duration}']\n    pull_policy: never\n    network_mode: none\n    labels:\n      io.dockpilot.job: '{job}'\n",
+            f.image
+        );
+        let result = f.compose(
+            "composeApply",
+            json!({"name":f.name,"files":[],"action":"deploy","contents":[source],"originals":[]}),
+        );
+        if job {
+            result?;
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("code {code}")), "{error}");
+        }
+    }
+    Ok(())
+}

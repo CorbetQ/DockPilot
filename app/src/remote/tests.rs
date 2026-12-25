@@ -14,8 +14,8 @@ fn profile_excludes_credentials_and_cannot_overwrite_changed_key() {
     let path = tmp.path().join("servers.json");
     let config = json!({"host":"192.168.10.2","port":2222,"user":"root","password":"private","keyPath":"secret"});
     let profile = || serde_json::from_value(config.clone()).unwrap();
-    remember(&path, profile(), "SHA256:one").unwrap();
-    assert!(remember(&path, profile(), "SHA256:two").is_err());
+    remember(&path, profile(), "SHA256:one", None).unwrap();
+    assert!(remember(&path, profile(), "SHA256:two", None).is_err());
     let saved = fs::read_to_string(path).unwrap();
     assert!(!saved.contains("private") && !saved.contains("secret"));
     assert!(saved.contains("SHA256:one"));
@@ -127,7 +127,21 @@ impl server::Handler for Mock {
             } else if command == GUARD {
                 cleanup.store(true, Ordering::SeqCst);
             } else if command.starts_with("set -euC") {
+                #[cfg(not(windows))]
                 assert_eq!(input.len(), 3 * MIB);
+                #[cfg(windows)]
+                crate::integrity::verify("x86_64", &input).unwrap();
+            } else if command == "exec /usr/bin/sudo -n -- /usr/local/sbin/dockpilot-observer" {
+                let req: Value = serde_json::from_slice(&input).unwrap();
+                let result = if req["op"] == "observerHello" {
+                    json!({"role":"observer","protocol":1})
+                } else {
+                    req
+                };
+                channel
+                    .data_bytes(json!({"value":result}).to_string())
+                    .await
+                    .unwrap();
             } else if command.ends_with("/agent") {
                 let request: Value = serde_json::from_slice(&input).unwrap();
                 channel
@@ -225,10 +239,11 @@ async fn local_ssh_lifecycle() -> Result<()> {
     assert!(login(invalid, |_| true, &settings_path).await.is_err());
     assert!(!settings_path.exists());
     let session = login(args, |fp| fp.starts_with("SHA256:"), &settings_path).await?;
-    fs::write(
-        temp.path().join("dockpilot-agent-x86_64"),
-        vec![41; 3 * MIB],
-    )?;
+    #[cfg(not(windows))]
+    let payload = vec![41; 3 * MIB];
+    #[cfg(windows)]
+    let payload = crate::integrity::fixture("x86_64")?;
+    fs::write(temp.path().join("dockpilot-agent-x86_64"), payload)?;
     let remote = deploy(session, temp.path()).await?;
     assert!(remote.fingerprint().starts_with("SHA256:"));
     let emit: Emit = Arc::new(|_| {});
@@ -252,7 +267,7 @@ async fn local_ssh_lifecycle() -> Result<()> {
         ),
     ] {
         let req = remote.call(op, payload.clone(), emit.clone()).await?;
-        assert_eq!(req, json!({"op":op,"payload":payload}));
+        assert_eq!(req, json!({"op":op,"payload":payload,"initialUser":"foo"}));
     }
     let dest = temp.path().join("download");
     let fetch = |path: &str| json!({"id":id,"path":path,"destination":dest});
@@ -393,4 +408,108 @@ async fn saved_credentials_require_both_pins_before_authentication() -> Result<(
     login(args, |_| panic!("unexpected trust prompt"), &profile).await?;
     assert!(state.password_seen.load(Ordering::SeqCst));
     Ok(())
+}
+
+#[test]
+fn profiles_upgraded_from_last_login_are_scoped_and_rotation_preserves_other_hosts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("servers.json");
+    fs::write(
+        &file,
+        serde_json::to_vec(
+            &json!({"trusted":{"[192.0.2.1]:22":"SHA256:one"},"last":{"host":"192.0.2.1","port":22,"user":"one"}}),
+        )?,
+    )?;
+    let other = || {
+        serde_json::from_value(json!({"host":"192.0.2.2","port":22,"user":"two","name":"Second"}))
+            .unwrap()
+    };
+    remember(&file, other(), "SHA256:two", None)?;
+    assert_eq!(settings(&file)?.profiles.len(), 2);
+    assert!(remember(&file, other(), "SHA256:new", Some("SHA256:stale")).is_err());
+    remember(&file, other(), "SHA256:new", Some("SHA256:two"))?;
+    let s = settings(&file)?;
+    assert_eq!(s.profiles.len(), 2);
+    assert_eq!(s.last.unwrap().name, "Second");
+    assert_eq!(s.trusted["[192.0.2.1]:22"], "SHA256:one");
+    assert_eq!(s.trusted["[192.0.2.2]:22"], "SHA256:new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn reassociation_requires_the_new_pin_before_password_auth_and_rejects_old_vault()
+-> Result<()> {
+    let (mut args, state) = mock_server().await?;
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("servers.json");
+    let actual = login(args.clone(), |_| true, &file).await?.fingerprint;
+    let profile = settings(&file)?.last.unwrap();
+    remember(&file, profile, "SHA256:retired", Some(&actual))?;
+    state.password_seen.store(false, Ordering::SeqCst);
+    args["rotation"] = json!({"old":"SHA256:retired","new":"SHA256:wrong"});
+    assert!(
+        login(
+            args.clone(),
+            |_| panic!("No trust-on-first-use during rotation"),
+            &file
+        )
+        .await
+        .is_err()
+    );
+    assert!(!state.password_seen.load(Ordering::SeqCst));
+    args["rotation"]["new"] = json!(actual);
+    login(
+        args.clone(),
+        |_| panic!("No trust-on-first-use during rotation"),
+        &file,
+    )
+    .await?;
+    assert!(state.password_seen.load(Ordering::SeqCst));
+    state.password_seen.store(false, Ordering::SeqCst);
+    args.as_object_mut().unwrap().remove("rotation");
+    args["pin"] = json!("SHA256:retired");
+    assert!(
+        login(args, |_| panic!("No trust-on-first-use with vault"), &file)
+            .await
+            .is_err()
+    );
+    assert!(!state.password_seen.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn observer_connects_without_an_upload_and_rejects_admin_requests() -> Result<()> {
+    let (mut args, state) = mock_server().await?;
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("servers.json");
+    args["access"] = json!("Observe");
+    let ssh = login(args, |_| true, &file).await?;
+    let remote = deploy(ssh, temp.path()).await?;
+    assert!(remote.is_observer());
+    assert!(remote.guard.lock().await.is_none());
+    let emit: Emit = Arc::new(|_| {});
+    let result = remote.call("live", json!({}), emit.clone()).await?;
+    assert_eq!(result["op"], "live");
+    assert_eq!(result["initialUser"], "foo");
+    for op in ["config", "terminalOpen", "updateContainer", "operations"] {
+        assert!(remote.call(op, Value::Null, emit.clone()).await.is_err());
+    }
+    assert_eq!(state.elevated.load(Ordering::SeqCst), 0);
+    remote.close().await;
+    Ok(())
+}
+
+#[test]
+fn older_and_removed_logins_still_support_verified_rotation() {
+    let conf: Settings = serde_json::from_value(json!({
+        "trusted":{"[192.0.2.1]:22":"SHA256:one","[2001:db8::8]:2222":"SHA256:two"},
+        "last":{"host":"192.0.2.1","port":22,"user":"owner"}
+    }))
+    .unwrap();
+    let list = list_profiles(conf);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["user"], "owner");
+    assert_eq!(list[1]["trustOnly"], true);
+    assert_eq!(list[1]["host"], "2001:db8::8");
+    assert_eq!(list[1]["trusted"], "SHA256:two");
 }

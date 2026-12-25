@@ -40,7 +40,7 @@ pub(super) struct Editor {
     services: Vec<String>,
     parsed: Option<Yaml>,
     fields: Option<[String; 7]>,
-    reveal: bool,
+    pub(super) reveal: bool,
     adding: bool,
     new_service: String,
     phone_size: Vec2,
@@ -753,7 +753,7 @@ impl Editor {
                         });
                     } else {
                         ui.colored_label(
-                            RED,
+                            Theme::new(ui.visuals().dark_mode).danger(),
                             state.errors.get("composeRead").unwrap_or(&self.issue),
                         );
                     }
@@ -770,7 +770,10 @@ impl Editor {
                         self.phone_size,
                     );
                     if !self.name.is_empty() && !project_name(&self.name) {
-                        ui.colored_label(RED, "Utilisez des minuscules, chiffres, tirets ou _.");
+                        ui.colored_label(
+                            Theme::new(ui.visuals().dark_mode).danger(),
+                            "Utilisez des minuscules, chiffres, tirets ou _.",
+                        );
                     }
                     ui.label(
                         RichText::new(format!(
@@ -846,9 +849,9 @@ impl Editor {
                     });
                 }
                 if !self.issue.is_empty() {
-                    ui.colored_label(RED, &self.issue);
+                    ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), &self.issue);
                 } else if let Some(error) = state.errors.get("composeApply") {
-                    ui.colored_label(RED, error);
+                    ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), error);
                 }
             });
         if self.contents.is_empty() {
@@ -999,6 +1002,31 @@ impl Pilot {
             danger,
         );
         if let Some(q) = &mut self.state.confirm {
+            let impacted: Vec<_> = arr(&self.state.inv["containers"])
+                .iter()
+                .filter(|c| c["project"] == e.name)
+                .map(|c| s(&c["name"]))
+                .collect();
+            let names = impacted
+                .iter()
+                .take(8)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !impacted.is_empty() {
+                let _ = write!(
+                    q.description,
+                    "\n\n{} conteneur(s) du projet susceptibles d’être interrompus · {}{}",
+                    impacted.len(),
+                    names,
+                    if impacted.len() > 8 { "…" } else { "" }
+                );
+            }
+            if action == "update" {
+                q.description.push_str("\nCopie à froid des montages locaux éligibles. Hors copie · bases externes, volumes en lecture seule, fichiers non montés, données temporaires.");
+            } else if action != "validate" {
+                q.description.push_str("\nAucune nouvelle copie automatique des données pour cette commande. Vérifiez votre sauvegarde avant de poursuivre.");
+            }
             if action == "purge" {
                 q.check = e.name.clone();
             }
@@ -1057,7 +1085,7 @@ impl Pilot {
                         });
                     } else {
                         ui.colored_label(
-                            RED,
+                            Theme::new(ui.visuals().dark_mode).danger(),
                             self.state.errors.get("composeRead").unwrap_or(&e.issue),
                         );
                     }
@@ -1075,7 +1103,10 @@ impl Pilot {
                                     .char_limit(128),
                             );
                             if !e.name.is_empty() && !project_name(&e.name) {
-                                ui.colored_label(RED, "Minuscules, chiffres, tirets ou _");
+                                ui.colored_label(
+                                    Theme::new(ui.visuals().dark_mode).danger(),
+                                    "Minuscules, chiffres, tirets ou _",
+                                );
                             }
                         });
                         ui.monospace(format!(
@@ -1160,9 +1191,9 @@ impl Pilot {
                         });
                     }
                     if !e.issue.is_empty() {
-                        ui.colored_label(RED, &e.issue);
+                        ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), &e.issue);
                     } else if let Some(error) = self.state.errors.get("composeApply") {
-                        ui.colored_label(RED, error);
+                        ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), error);
                     }
                     ui.separator();
                     ui.horizontal(|ui| {

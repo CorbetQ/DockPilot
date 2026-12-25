@@ -23,6 +23,7 @@ pub(crate) struct Vault {
     pending: Option<Credentials>,
     prompt: Option<Prompt>,
     protected: bool,
+    secure: bool,
     locked: bool,
     auto_open: bool,
     pub(crate) error: String,
@@ -44,6 +45,7 @@ impl Vault {
             pending: None,
             prompt: None,
             protected: false,
+            secure: saved,
             locked: false,
             auto_open: saved && available,
             error: String::new(),
@@ -60,12 +62,7 @@ impl Vault {
         } else {
             "Mémoriser avec mon empreinte"
         };
-        if ui
-            .add_enabled(self.available, Checkbox::new(&mut self.enrolled, label))
-            .changed()
-        {
-            android::secure_window(self.enrolled || self.saved);
-        }
+        ui.add_enabled(self.available, Checkbox::new(&mut self.enrolled, label));
         if !self.available {
             ui.small(
                 "Requiert Android 11 ou plus et une biométrie forte enregistrée sur ce téléphone.",
@@ -119,7 +116,6 @@ impl Vault {
         self.enrolled = false;
         self.error.clear();
         self.available = self.path.is_some() && biometric::supported();
-        android::secure_window(self.saved);
     }
 
     pub(crate) fn observe_focus(&mut self, input: &RawInput) {
@@ -186,6 +182,23 @@ impl Vault {
 }
 
 impl Pilot {
+    pub(crate) fn protect_sensitive_window(&mut self) {
+        let f = &self.form;
+        let need = !self.demo()
+            && (self.state.remote.is_some()
+                || self.vault.saved
+                || self.vault.enrolled
+                || f.loading
+                || f.show
+                || !f.password.is_empty()
+                || !f.key.is_empty()
+                || !f.admin_password.is_empty()
+                || f.prompt_access);
+        if need != self.vault.secure {
+            android::secure_window(need);
+            self.vault.secure = need;
+        }
+    }
     pub(crate) fn begin_unlock(&mut self) {
         if self.vault.prompt.is_none()
             && let Err(message) = self.vault.open()

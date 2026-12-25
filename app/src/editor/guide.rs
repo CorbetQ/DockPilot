@@ -485,6 +485,18 @@ fn draft_ui(
 }
 
 impl Editor {
+    pub(crate) fn conceal(&mut self) {
+        self.reveal = false;
+        if let Some(draft) = &mut self.guide.edit {
+            draft.reveal = false;
+        }
+        // Keep the draft in memory, but leave the raw source on focus loss.
+        if self.yaml {
+            self.yaml = false;
+            self.guided = true;
+        }
+    }
+
     pub(super) fn guided_change(&mut self, after: String) {
         if self.contents[self.index] != after {
             let before = std::mem::replace(&mut self.contents[self.index], after);
@@ -680,7 +692,7 @@ impl Editor {
             self.guided_action(action);
         }
         if let Some(message) = self.guide.error {
-            ui.colored_label(RED, message);
+            ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), message);
         }
     }
 }

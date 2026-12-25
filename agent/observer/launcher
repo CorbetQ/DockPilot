@@ -1,0 +1,10 @@
+#!/bin/sh
+# Installed as root:root, 0755, /usr/local/sbin/dockpilot-observer.
+# Do not pass client arguments, the caller's working directory, HOME or PATH
+# into the root process. The only protocol input is a JSON request on stdin.
+set -eu
+[ "$#" -eq 0 ] && [ "${SUDO_USER:-}" = dockpilot-view ] || exit 77
+cd /
+umask 077
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
+  /usr/local/libexec/dockpilot-observer-agent --observe

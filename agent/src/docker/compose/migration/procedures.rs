@@ -312,12 +312,19 @@ fn collect(
     let Some(number) = number(repo, target) else {
         return json!({"repo":repo,"sources":[],"warning":"Impossible d’associer ce tag à une version officielle précise."});
     };
+    // Attach the requested version and read time to this preview. Dates
+    // are not release dates and never authorize a deployment on their own.
+    let requested_tag = format!("{prefix}{number}");
+    let fetched_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
     let mut remaining = MAX_BYTES;
     let mut lines = MAX_LINES;
     let mut sources = Vec::new();
     let mut warnings = Vec::new();
     let mut guidance = false;
-    for source in requests(repo, version, number, format!("{prefix}{number}")) {
+    for source in requests(repo, version, number, requested_tag.clone()) {
         let raw = source.heading.is_some();
         let data = get(&source.path, raw).and_then(|body| source.extract(&body));
         let content = match data {
@@ -377,5 +384,5 @@ fn collect(
             "Aucune consigne de migration claire détectée. Vérifiez le guide de l’éditeur.".into(),
         );
     }
-    json!({"repo":repo,"sources":sources,"warning":warnings.join("\n")})
+    json!({"repo":repo,"sources":sources,"warning":warnings.join("\n"),"requestedTag":requested_tag,"fetchedAt":fetched_at})
 }

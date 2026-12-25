@@ -49,6 +49,7 @@ struct Fixture<'a> {
     auth: &'static str,
     fail: Cell<&'static str>,
     reloads: Cell<usize>,
+    lease: Cell<Option<u64>>,
 }
 impl<'a> Fixture<'a> {
     fn new(config: &'a Config) -> Self {
@@ -58,6 +59,7 @@ impl<'a> Fixture<'a> {
             auth: "any",
             fail: Cell::new(""),
             reloads: Cell::new(0),
+            lease: Cell::new(None),
         }
     }
 }
@@ -76,7 +78,11 @@ impl Host for Fixture<'_> {
     }
     fn effective(&self, user: Option<&str>, peer: Peer) -> Result<Policy> {
         let rule = self.config.rule()?;
-        let root = rule.filter(|r| r.source == peer.source && user == Some("root"));
+        let root = rule.filter(|r| {
+            r.source == peer.source
+                && user == Some("root")
+                && (r.lease.is_none() || r.lease == self.lease.get())
+        });
         let mode = root.map_or("no", |rule| rule.mode);
         let pass = if self.password { "yes" } else { "no" };
         let mut policy = format!(
@@ -91,6 +97,15 @@ impl Host for Fixture<'_> {
             policy.push_str("allowagentforwarding yes\n");
         }
         Ok(Policy(policy))
+    }
+    fn schedule_lease(&self, token: u64) -> Result<()> {
+        ensure!(self.fail.get() != "no-timer", "timer missing");
+        assert!(
+            !self.config.path().exists(),
+            "temporary permission scheduled too late"
+        );
+        self.lease.set(Some(token));
+        Ok(())
     }
     fn reload(&self) -> Result<()> {
         self.reloads.set(self.reloads.get() + 1);
@@ -110,7 +125,8 @@ fn reversible_single_address_and_unchanged_files() -> Result<()> {
         let mut host = Fixture::new(&config);
         host.password = password;
         let s = status(&config, &host)?;
-        let mode = if password { "yes" } else { "prohibit-password" };
+        let mode = "prohibit-password";
+        assert_eq!(s["canTemporaryPassword"], password);
         assert_eq!(s["targetMode"], mode);
         let enabled = apply(&config, &host, &s, true)?;
         assert_eq!(enabled["mode"], mode);
@@ -213,6 +229,7 @@ fn disallow_broad_subnets_and_ambiguous_connections() {
     let text = Rule {
         source: "2001:db8::8".parse().unwrap(),
         mode: "yes",
+        lease: None,
     }
     .render();
     assert!(text.contains("/128"));
@@ -278,15 +295,96 @@ fn openssh_validates_debian_style_config_without_starting_a_server() -> Result<(
         let s = status(&c, &host)?;
         assert_eq!(s["mode"], "no");
         let applied = apply(&c, &host, &s, true)?;
-        assert_eq!(
-            applied["mode"],
-            if password == "yes" {
-                "yes"
-            } else {
-                "prohibit-password"
-            }
-        );
+        assert_eq!(applied["mode"], "prohibit-password");
         assert_eq!(apply(&c, &host, &applied, false)?, s);
+        if password == "yes" {
+            // Validate the exact Match / nested Include combination, changing
+            // only the volatile directory for the isolated fixture.
+            let lease = Rule {
+                source: peer().source,
+                mode: "yes",
+                lease: Some(1234),
+            };
+            let runtime = c.dir.join("runtime.conf");
+            fs::write(
+                c.path(),
+                lease
+                    .render()
+                    .replace("/run/dockpilot-root-1234.conf", runtime.to_str().unwrap()),
+            )?;
+            fs::write(&runtime, "PermitRootLogin yes\n")?;
+            host.validate()?;
+            let active = Probes::read(&host, peer(), peer().source)?;
+            assert_eq!(active.root.mode()?, "yes");
+            assert_eq!(active.other_ip.mode()?, "no");
+            assert_eq!(active.other_user.mode()?, "no");
+            fs::remove_file(runtime)?;
+            host.validate()?;
+            assert_eq!(host.effective(Some("root"), peer())?.mode()?, "no");
+            fs::remove_file(c.path())?;
+        }
     }
+    fs::write(c.path(), include_str!("../../observer/sshd.conf"))?;
+    host.validate()?;
+    let observer = host.effective(Some("dockpilot-view"), peer())?;
+    for (field, expected) in [
+        ("authenticationmethods", "publickey"),
+        ("authorizedkeysfile", "/etc/ssh/dockpilot-view.keys"),
+        (
+            "forcecommand",
+            "/usr/bin/sudo -n -- /usr/local/sbin/dockpilot-observer",
+        ),
+        ("disableforwarding", "yes"),
+        ("permittty", "no"),
+        ("permittunnel", "no"),
+        ("permituserrc", "no"),
+    ] {
+        assert_eq!(observer.field(field), Some(expected), "{field}");
+    }
+    assert_eq!(
+        host.effective(Some("root"), peer())?.field("forcecommand"),
+        Some("none")
+    );
     Ok(())
+}
+
+#[test]
+fn password_requires_a_distinct_confirmation_and_server_timer() -> Result<()> {
+    let (_temp, c) = temp()?;
+    let h = Fixture::new(&c);
+    let s = status(&c, &h)?;
+    assert_eq!(s["targetMode"], "prohibit-password");
+    let mut req = request(&s, true);
+    req["temporaryPassword"] = json!(true);
+    assert!(manage(&c, &h, peer(), "sshRootSet", &req).is_err());
+    req["confirm"] = json!("ENABLE ROOT FOR 15 MIN");
+    h.fail.set("no-timer");
+    assert!(manage(&c, &h, peer(), "sshRootSet", &req).is_err());
+    assert!(!c.path().exists());
+    h.fail.set("");
+    let active = manage(&c, &h, peer(), "sshRootSet", &req)?;
+    assert_eq!(active["mode"], "yes");
+    assert_eq!(active["temporary"], true);
+    assert!(!fs::read_to_string(c.path())?.contains("PermitRootLogin yes"));
+    // Simulate a server-side expiry with no connection from the client.
+    h.lease.set(None);
+    let expired = status(&c, &h)?;
+    assert_eq!(expired["mode"], "no");
+    assert!(apply(&c, &h, &active, false).is_err());
+    assert_eq!(apply(&c, &h, &expired, false)?, s);
+    Ok(())
+}
+
+#[test]
+fn root_lease_parser_refuses_modified_runtime_path() {
+    let r = Rule {
+        source: peer().source,
+        mode: "yes",
+        lease: Some(9),
+    };
+    let text = r.render();
+    assert!(Rule::parse(&text).is_ok());
+    assert!(Rule::parse(&text.replace("/run/", "/tmp/")).is_err());
+    assert!(Rule::parse(&text.replace("9.conf", "09.conf")).is_err());
+    assert!(Rule::parse(&(text + "PermitRootLogin yes\n")).is_err());
 }

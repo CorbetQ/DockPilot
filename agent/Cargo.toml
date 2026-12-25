@@ -13,7 +13,7 @@ regex = "1"
 tempfile = "3"
 libc = "0.2"
 fs2 = "0.4"
-rusqlite = {version = "0.37", features = ["bundled"]}
+rusqlite = {version = "0.41", features = ["bundled"]}
 sha2 = "0.10"
 saphyr-parser = "0.4.1"
 semver = "1"

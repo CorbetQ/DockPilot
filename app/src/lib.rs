@@ -19,9 +19,13 @@ mod dashboard;
 mod demo;
 mod details;
 mod editor;
+#[cfg(any(windows, test))]
+mod integrity;
 mod migration;
 mod mobile;
+mod operations;
 mod phone_login;
+mod recovery;
 mod remote;
 #[cfg(test)]
 mod snapshots;
@@ -59,6 +63,9 @@ fn theme_file() -> Option<PathBuf> {
 
 #[derive(Default)]
 struct Login {
+    name: String,
+    profiles: Option<Vec<V>>,
+    rotation: Option<access::Rotation>,
     host: String,
     port: String,
     user: String,
@@ -78,13 +85,20 @@ struct Login {
 }
 impl Login {
     fn load() -> Self {
-        let p = remote::profile();
+        Self::from_profile(&remote::profile())
+    }
+    fn from_profile(p: &V) -> Self {
         Self {
+            name: s(&p["name"]).into(),
             host: s(&p["host"]).into(),
             port: p["port"].as_u64().unwrap_or(22).to_string(),
-            user: p["user"].as_str().unwrap_or("root").into(),
-            by_key: p["by_key"] == true,
-            access: serde_json::from_value(p["access"].clone()).unwrap_or_default(),
+            user: p["user"].as_str().unwrap_or("dockpilot-view").into(),
+            by_key: p.is_null() || p["by_key"] == true,
+            access: if p.is_null() {
+                access::Mode::Observe
+            } else {
+                serde_json::from_value(p["access"].clone()).unwrap_or_default()
+            },
             separate_password: p["separate_password"] == true,
             ..Default::default()
         }
@@ -141,11 +155,14 @@ struct Session {
     page: Page,
     inv: V,
     live: V,
+    sampling: dashboard::telemetry::Sampling,
     base: V,
     series: VecDeque<V>,
     past: V,
     storage: V,
     collector: V,
+    recovery: V,
+    ops: operations::Panel,
     ssh_root: V,
     polls: HashMap<Op, Instant>,
     pending: HashMap<Op, u64>,
@@ -189,6 +206,8 @@ fn mutating(op: Op) -> bool {
             | "composeApply"
             | "composeMigrate"
             | "collector"
+            | "recovery"
+            | "operations"
             | "updateContainer"
             | "sshRootSet"
     )
@@ -252,7 +271,17 @@ impl Pilot {
             return;
         }
         let f = &mut self.form;
-        if f.access != access::Mode::Direct && matches!(f.user.trim(), "" | "root") {
+        if f.access == access::Mode::Observe && matches!(f.user.trim(), "" | "root") {
+            f.error = "Indiquez le compte de lecture dédié, sans droits root ou Docker.".into();
+            return;
+        }
+        if pin.is_none() && f.rotation.as_ref().is_some_and(|r| !r.valid(f)) {
+            f.error =
+                "Réassociation incomplète. Vérifiez le serveur et son empreinte dans Profils."
+                    .into();
+            return;
+        }
+        if f.access.elevated() && matches!(f.user.trim(), "" | "root") {
             f.error = "Pour passer root après la connexion, indiquez d’abord l’identifiant SSH de votre compte standard.".into();
             return;
         }
@@ -266,12 +295,14 @@ impl Pilot {
         let (mode, admin_password) = f.access_parameters();
         let key = std::mem::take(&mut f.key);
         let mut p = json!({
-            "host": f.host.trim(), "port": f.port.parse::<u16>().unwrap_or_default(),
+            "name": f.name.trim(), "host": f.host.trim(), "port": f.port.parse::<u16>().unwrap_or_default(),
             "user": f.user.trim(), "method": if f.by_key {"key"} else {"password"},
             "elevation": mode, "access":f.access, "separate_password":f.separate_password
         });
         if let Some(pin) = pin {
             p["pin"] = V::String(pin);
+        } else if let Some(rotation) = f.rotation.take() {
+            p["rotation"] = rotation.pins();
         }
         p["keyPath"] = V::String(key);
         p["password"] = V::String(std::mem::take(&mut f.password));
@@ -335,6 +366,15 @@ impl Pilot {
         payload: V,
         danger: bool,
     ) {
+        if (mutating(op) || matches!(op, "download" | "updateSelection"))
+            && self.state.remote.as_ref().is_some_and(|r| r.is_observer())
+        {
+            self.notify(
+                "Lecture seule. Dans les réglages, changez de compte SSH pour administrer.",
+                true,
+            );
+            return;
+        }
         self.state.confirm = Some(Confirm {
             title: title.into(),
             description: description.into(),
@@ -354,6 +394,10 @@ impl Pilot {
         let (terminal_tx, mut receiver) = tokio::sync::mpsc::unbounded_channel::<TerminalRequest>();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
+        if !remote.is_observer() {
+            self.rt
+                .spawn(remote::Remote::watch_admin(Arc::downgrade(&remote)));
+        }
         self.state.remote = Some(remote.clone());
         self.state.terminal_tx = Some(terminal_tx);
         self.rt.spawn(async move {
@@ -418,7 +462,12 @@ impl Pilot {
         st.next += 1;
         st.pending.insert(op, seq);
         st.polls.insert(op, Instant::now());
-        st.errors.remove(op);
+        if !matches!(
+            op,
+            "live" | "hostLive" | "inventory" | "history" | "collector"
+        ) {
+            st.errors.remove(op);
+        }
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         if let Some(demo) = st.demo.as_mut() {
@@ -444,15 +493,21 @@ impl Pilot {
             }
         } else if let Some(remote) = st.remote.clone() {
             #[cfg(target_os = "android")]
-            let report =
-                if op == "updateContainer" || (op == "composeMigrate" && p["action"] == "apply") {
-                    st.monitor.deployment_report()
-                } else {
-                    None
-                };
+            let report = if op == "updateContainer"
+                || (op == "composeApply" && p["action"] == "update")
+                || (op == "composeMigrate" && p["action"] == "apply")
+            {
+                st.monitor.deployment_report()
+            } else {
+                false
+            };
             self.rt.spawn(async move {
                 let result = remote
-                    .call(op, p, Arc::new(|_| {}))
+                    .call(
+                        if op == "hostLive" { "live" } else { op },
+                        p,
+                        Arc::new(|_| {}),
+                    )
                     .await
                     .map_err(|e| e.to_string());
                 #[cfg(target_os = "android")]
@@ -508,13 +563,25 @@ impl Pilot {
             }
             Err(msg) => {
                 st.errors.insert(op, msg.clone());
+                if op == "incidents" {
+                    // A previous response may have been healthy. Invalidate all cached probes.
+                    st.ops.status["fresh"] = json!(false);
+                    if let Some(checks) = st.ops.status["checks"].as_object_mut() {
+                        for value in checks.values_mut() {
+                            *value = V::Null;
+                        }
+                    }
+                    operations::merge(&mut st.inv, &st.ops.status);
+                }
                 if op == "sshRootSet" || op == "sshRootStatus" {
                     st.ssh_root = V::Null;
                 }
                 if !matches!(
                     op,
                     "inventory"
+                        | "incidents"
                         | "live"
+                        | "hostLive"
                         | "history"
                         | "logs"
                         | "files"
@@ -534,25 +601,28 @@ impl Pilot {
             }
         };
         match op {
+            "operations" => {
+                st.ops.status = v.clone();
+                st.ops.data = v;
+                st.polls.remove("incidents");
+                st.pending.remove("incidents");
+            }
+            "incidents" => {
+                st.ops.status = v;
+                operations::merge(&mut st.inv, &st.ops.status);
+            }
+            "recovery" => st.recovery = v,
             "inventory" => {
+                operations::merge(&mut v, &st.ops.status);
                 st.updates.reconcile(&v);
                 st.inv = v;
+                st.reconcile_source();
             }
             "updateContainer" => {
                 self.close_service();
                 self.notify(v.as_str().unwrap_or("Mise à jour terminée."), false);
             }
-            "live" => {
-                st.base = v
-                    .as_object_mut()
-                    .and_then(|m| m.remove("_baseline"))
-                    .unwrap_or_default();
-                if st.series.len() >= 600 {
-                    st.series.pop_front();
-                }
-                st.series.push_back(v.clone());
-                st.live = v;
-            }
+            "hostLive" | "live" => st.apply_measurement(op, v),
             "history" => st.past = v,
             "storage" => st.storage = v,
             "collector" => st.collector = v,
@@ -623,9 +693,12 @@ impl Pilot {
             }
         }
         if self.state.remote.as_ref().is_some_and(|r| r.is_closed()) {
-            self.logout(
-                "Connexion SSH interrompue. Reconnectez-vous pour vérifier l’état réel du serveur.",
-            )
+            let expired = self.state.remote.as_ref().is_some_and(|r| r.expired());
+            self.logout(if expired {
+                remote::EXPIRED
+            } else {
+                "Connexion SSH interrompue. Reconnectez-vous pour vérifier l’état réel du serveur."
+            })
         }
     }
     fn poll(&mut self, op: Op, seconds: u64, payload: V) {
@@ -644,8 +717,11 @@ impl Pilot {
         if let Some(rows) = self.state.monitor.take_updates() {
             self.state.updates.merge_monitor(&rows, &self.state.inv);
         }
+        if !self.demo() {
+            self.poll("incidents", 15, json!({}));
+        }
         self.advance_scan();
-        self.poll("live", 3, json!({"_baseline":self.state.base}));
+        self.poll_measurements();
         self.poll("inventory", 15, json!({}));
         match self.state.page {
             Page::Home | Page::Performance => self.poll(
@@ -665,6 +741,7 @@ impl Pilot {
         }
     }
     fn new_history(&mut self) {
+        self.state.errors.remove("history");
         self.state.past = V::Null;
         self.state.polls.remove("history");
         self.state.pending.remove("history");
@@ -722,13 +799,28 @@ impl Pilot {
                 .frame(t.panel())
                 .show(ctx, |ui| {
                     ui.set_width(max_width.min(470.));
+                    // Leave room for the action row on phones and larger dialogs.
+                    ui.set_max_height(max_height);
+                    if ctx.content_rect().width() < 900. || ctx.content_rect().height() < 650. {
+                        ui.spacing_mut().interact_size.y = 48.;
+                    }
                     ScrollArea::vertical()
                         .max_height(max_height)
                         .show(ui, |ui| {
                             heading(ui, &q.title);
+                            if self.state.remote.is_some() {
+                                ui.label(
+                                    RichText::new(self.login_target()).strong().color(t.primary),
+                                );
+                            }
                             ui.label(&q.description);
                             if !q.changes.is_empty() {
-                                ui.checkbox(&mut q.reveal, "Voir les changements, secrets inclus");
+                                ui.collapsing("Comparer les modifications filtrées", |ui| {
+                                    ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                                        ui.monospace(remote::redact(&q.changes));
+                                    });
+                                });
+                                ui.checkbox(&mut q.reveal, "Afficher l’original avec les secrets");
                                 if q.reveal {
                                     ScrollArea::vertical().max_height(240.).show(ui, |ui| {
                                         ui.monospace(&q.changes);
@@ -737,7 +829,11 @@ impl Pilot {
                             }
                             if !q.check.is_empty() {
                                 ui.label(format!("Saisissez « {} » pour confirmer.", q.check));
-                                ui.text_edit_singleline(&mut q.answer);
+                                ui.add(
+                                    TextEdit::singleline(&mut q.answer)
+                                        .min_size(vec2(0., ui.spacing().interact_size.y))
+                                        .desired_width(f32::INFINITY),
+                                );
                             }
                             ui.horizontal_wrapped(|ui| {
                                 if btn(ui, "Annuler") {
@@ -783,10 +879,29 @@ impl eframe::App for Pilot {
         // Reserve a dark strip for the system's light status and gesture icons.
         rgb(0x171f31).to_normalized_gamma_f32()
     }
-    #[cfg(target_os = "android")]
-    fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
-        android::fit_screen(ctx, input);
-        self.vault.observe_focus(input);
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        #[cfg(target_os = "android")]
+        {
+            android::fit_screen(_ctx, input);
+            self.vault.observe_focus(input);
+        }
+        if !input.focused
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+        {
+            self.form.show = false;
+            if let Some(drawer) = &mut self.state.drawer {
+                drawer.reveal = false;
+            }
+            if let Some(editor) = &mut self.state.editor {
+                editor.conceal();
+            }
+            if let Some(q) = &mut self.state.confirm {
+                q.reveal = false;
+            }
+        }
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx)
@@ -811,6 +926,22 @@ impl eframe::App for Pilot {
 impl Pilot {
     fn draw(&mut self, ctx: &Context) {
         self.process();
+        if let Some(remote) = self.state.remote.as_ref()
+            && ctx.input(|i| {
+                i.focused
+                    && i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton { pressed: true, .. }
+                                | egui::Event::Key { pressed: true, .. }
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::Text(_)
+                        )
+                    })
+            })
+        {
+            remote.activity();
+        }
         let t = Theme::new(self.dark);
         #[cfg(target_os = "android")]
         if self.biometric_gate(ctx, t) {
@@ -831,6 +962,10 @@ impl Pilot {
             self.login_ui(ctx, t)
         }
         self.overlays(ctx);
+        #[cfg(target_os = "android")]
+        self.show_notice(ctx, t);
+        #[cfg(target_os = "android")]
+        self.protect_sensitive_window();
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }

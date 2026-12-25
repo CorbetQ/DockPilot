@@ -10,18 +10,21 @@ use ristretto_classfile::{
 enum Adapter {
     Service,
     Biometric,
+    Router,
 }
 
 impl Adapter {
     fn name(self) -> &'static str {
         match self {
             Self::Service => "MonitorService",
+            Self::Router => "LocalActivity",
             Self::Biometric => "BiometricCallback",
         }
     }
 
     fn superclass(self) -> &'static str {
         match self {
+            Self::Router => "android/app/Activity",
             Self::Service => "android/app/Service",
             Self::Biometric => "android/hardware/biometrics/BiometricPrompt$AuthenticationCallback",
         }
@@ -57,6 +60,41 @@ fn adapter_class(adapter: Adapter) -> Result<Vec<u8>> {
         ),
     ];
     match adapter {
+        Adapter::Router => {
+            let create = pool.add_method_ref(super_class, "onCreate", "(Landroid/os/Bundle;)V")?;
+            let route = pool.add_method_ref(this_class, "route", "(Landroid/os/Bundle;)V")?;
+            declarations.extend([
+                (
+                    Flags::PUBLIC,
+                    "onCreate",
+                    "(Landroid/os/Bundle;)V",
+                    2,
+                    vec![
+                        Aload_0,
+                        Aload_1,
+                        Invokespecial(create),
+                        Aload_0,
+                        Aload_1,
+                        Invokespecial(route),
+                        Return,
+                    ],
+                ),
+                (
+                    Flags::PRIVATE | Flags::NATIVE,
+                    "route",
+                    "(Landroid/os/Bundle;)V",
+                    0,
+                    vec![],
+                ),
+                (
+                    native,
+                    "onActivityResult",
+                    "(IILandroid/content/Intent;)V",
+                    0,
+                    vec![],
+                ),
+            ]);
+        }
         Adapter::Service => {
             let stopped = pool.add_method_ref(this_class, "stopped", "()V")?;
             let destroy = pool.add_method_ref(super_class, "onDestroy", "()V")?;
@@ -130,8 +168,7 @@ fn adapter_class(adapter: Adapter) -> Result<Vec<u8>> {
         } else {
             vec![Attribute::Code {
                 name_index: code_name,
-                // Each call consumes a single reference and returns void.
-                max_stack: 1,
+                max_stack: 2,
                 max_locals: locals,
                 code,
                 exception_table: Vec::new(),
@@ -168,7 +205,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .ok_or("Dossier de destination manquant.")?;
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir)?;
-    for adapter in [Adapter::Service, Adapter::Biometric] {
+    for adapter in [Adapter::Service, Adapter::Biometric, Adapter::Router] {
         let path = dir.join(format!("{}.class", adapter.name()));
         std::fs::write(path, adapter_class(adapter)?)?;
     }
@@ -243,5 +280,18 @@ fn biometric_callback_and_dialog_listener_match_sdk() -> Result<()> {
         pool.try_get_class(class.interfaces[0])?,
         "android/content/DialogInterface$OnClickListener"
     );
+    Ok(())
+}
+
+#[test]
+fn local_activity_jni_signatures() -> Result<()> {
+    let class = verify(
+        Adapter::Router,
+        &[
+            ("route", "(Landroid/os/Bundle;)V"),
+            ("onActivityResult", "(IILandroid/content/Intent;)V"),
+        ],
+    )?;
+    assert_eq!(class.class_name()?, "com/corbetq/dockpilot/LocalActivity");
     Ok(())
 }

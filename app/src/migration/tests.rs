@@ -267,3 +267,57 @@ fn invalid_source_links_and_oversized_imports_are_never_opened() {
     ]}));
     assert_eq!(guides.sources.len(), 2);
 }
+
+#[test]
+fn incomplete_or_unrelated_sources_require_independent_review_for_each_target() {
+    for (tag, warning, body) in [
+        ("v4.0.1", "Extrait limité", "Upgrade path"),
+        ("v4.0.2", "", "Upgrade path"),
+        ("v4.0.1", "", "☃"),
+    ] {
+        let mut a = session();
+        let m = a.state.migration.as_mut().unwrap();
+        m.inspect().unwrap();
+        let preview = json!({"target":"v4.0.1","token":"fake","immich":true,
+            "images":[{"from":"old","to":"new","service":"immich"}],
+            "dataBackup":{"count":0,"services":[]},
+            "procedures":{"warning":warning,"repo":"immich-app/immich","fetchedAt":1_800_000_000,"requestedTag":"v4.0.1","sources":[
+                {"tag":tag,"url":format!("https://github.com/immich-app/immich/releases/tag/{tag}"),"text":body}
+            ]}
+        });
+        m.received(Ok(preview));
+        assert!(m.phase == Phase::Review);
+        assert!(m.procedure.reading_date().unwrap().ends_with("UTC"));
+        assert_eq!(m.checks[0].step.evidence, advisor::Evidence::Recheck);
+        for c in m.checks.iter_mut().skip(1) {
+            c.checked = true
+        }
+        m.confirm = m.project.clone();
+        m.backup = true;
+        m.phase = Phase::Confirm;
+        assert!(m.apply().is_none());
+        m.checks[0].checked = true;
+        assert!(m.apply().is_some());
+    }
+}
+
+#[test]
+fn exact_stage_can_include_immich_base_and_supported_docker_suffixes() {
+    for (repo, target, tag) in [
+        ("nextcloud-releases/server", "32.0.10-apache", "v32.0.10"),
+        ("dani-garcia/vaultwarden", "1.38.0-alpine", "1.38.0"),
+        ("immich-app/immich", "v4.0.1", "v4.0.1"),
+    ] {
+        let mut notes = vec![
+            json!({"tag":tag,"url":format!("https://github.com/{repo}/releases/tag/{tag}"),"text":"Upgrade notes"}),
+        ];
+        if repo == "immich-app/immich" {
+            notes.push(json!({"tag":"v4.0.0","url":"https://github.com/immich-app/immich/releases/tag/v4.0.0","text":"Upgrade now"}));
+        }
+        let doc = Procedure::read(
+            json!({"repo":repo,"sources":notes,"requestedTag":tag,"fetchedAt":1_800_000_000}),
+        );
+        assert_eq!(doc.correspondence(target), Ok(()));
+        assert!(doc.correspondence("v4.0.0").is_err());
+    }
+}

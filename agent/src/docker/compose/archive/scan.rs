@@ -32,6 +32,8 @@ pub(super) fn allowed(path: &Path, state: &Path, bind: bool) -> Result<()> {
                 "/var/lib/containerd",
                 "/opt/dockpilot/state",
                 "/opt/dockpilot/backups",
+                "/opt/dockpilot/external",
+                "/opt/dockpilot/recovery",
             ]
             .iter()
             .any(|dir| path.starts_with(dir))

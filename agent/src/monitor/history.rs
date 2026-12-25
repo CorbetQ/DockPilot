@@ -22,6 +22,24 @@ const FIELDS: [&str; 11] = [
 const AVG: &str = "avg(cpu),avg(ram),avg(ramTotal),avg(disk),avg(diskTotal),avg(rx),avg(tx),avg(read),avg(write),avg(temp),avg(uptime)";
 const DAY: i64 = 86400;
 
+// The absolute peak and number of valid readings are independent of AVG.
+// In particular an absent reading must not become a zero or a successful sample.
+fn summary_sql() -> String {
+    let metric = |agg: &str| {
+        let fields = FIELDS
+            .iter()
+            .map(|k| format!("'{k}',{agg}({k})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("json_object({fields},'ramPercent',{agg}(100.0*ram/NULLIF(ramTotal,0)))")
+    };
+    format!(
+        "json_object('peak',{},'valid',{},'count',COUNT(*))",
+        metric("MAX"),
+        metric("COUNT")
+    )
+}
+
 fn reader(path: &Path) -> Result<Option<Connection>> {
     if !path.try_exists()? {
         return Ok(None);
@@ -54,14 +72,31 @@ pub(super) fn read(path: &Path, hours: f64, id: &str, now: i64) -> Result<Value>
     } else {
         3600
     };
+    // Pre-upgrade consolidated hours have no recoverable peaks. Never
+    // display their stored average as an observed maximum.
+    let has_rollups = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sample_rollups' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let old_summary = if has_rollups {
+        "(SELECT summary FROM sample_rollups WHERE id=?1 AND ts=grouped.stamp)"
+    } else {
+        "NULL"
+    };
     let mut statement = db.prepare(&format!(
-        "SELECT MIN(ts)*1000,{AVG} FROM samples
-        WHERE id=?1 AND ts BETWEEN ?2 AND ?3 GROUP BY ts/?4 ORDER BY MIN(ts)"
+        "WITH grouped AS (SELECT MIN(ts) stamp,{AVG},{} summary FROM samples
+        WHERE id=?1 AND ts BETWEEN ?2 AND ?3 GROUP BY ts/?4)
+        SELECT *, CASE WHEN stamp < COALESCE((SELECT rollup FROM baseline LIMIT 1),0)
+            THEN {old_summary} ELSE summary END FROM grouped ORDER BY stamp",
+        summary_sql()
     ))?;
     let rows = statement.query_map(
         params![id, now - (hours * 3600.) as i64, now, step],
         |row| {
-            let mut sample = json!({"time":row.get::<_, i64>(0)?});
+            let aggregate=row.get::<_,Option<String>>(FIELDS.len()+2)?;
+            let summary:Option<Value> = aggregate.as_deref().and_then(|text|serde_json::from_str(text).ok());
+            let mut sample = json!({"time":row.get::<_, i64>(0)?*1000,"expectedSamples":step/60,"statistics":summary});
             for (i, key) in FIELDS.iter().enumerate() {
                 sample[*key] = json!(row.get::<_, Option<f64>>(i + 1)?);
             }
@@ -85,6 +120,9 @@ pub(super) fn record(path: &Path, raw: &Value) -> Result<()> {
         rx REAL, tx REAL, read REAL, write REAL, temp REAL, uptime REAL,
         PRIMARY KEY(id, ts)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS by_time ON samples(ts);
+        CREATE TABLE IF NOT EXISTS sample_rollups (
+            id TEXT, ts INTEGER, summary TEXT NOT NULL, PRIMARY KEY(id,ts)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS rollup_by_time ON sample_rollups(ts);
         CREATE TABLE IF NOT EXISTS baseline (data TEXT, rollup INTEGER);",
     )?;
     let (data, cursor): (String, i64) = tx
@@ -124,6 +162,14 @@ pub(super) fn record(path: &Path, raw: &Value) -> Result<()> {
     if cutoff > cursor {
         tx.execute(
             &format!(
+                "INSERT OR REPLACE INTO sample_rollups SELECT id,ts/3600*3600,{}
+                     FROM samples WHERE ts>=?1 AND ts<?2 GROUP BY id,ts/3600",
+                summary_sql()
+            ),
+            params![cursor, cutoff],
+        )?;
+        tx.execute(
+            &format!(
                 "CREATE TEMP TABLE hourly AS SELECT id,ts/3600*3600,{AVG} FROM samples
             WHERE ts >= ?1 AND ts < ?2 GROUP BY id,ts/3600"
             ),
@@ -141,6 +187,7 @@ pub(super) fn record(path: &Path, raw: &Value) -> Result<()> {
         params![raw.to_string(), cursor.max(cutoff)],
     )?;
     tx.execute("DELETE FROM samples WHERE ts < ?1", [ts - 30 * DAY])?;
+    tx.execute("DELETE FROM sample_rollups WHERE ts < ?1", [ts - 30 * DAY])?;
     tx.commit()?;
     Ok(())
 }

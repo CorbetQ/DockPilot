@@ -1,3 +1,4 @@
+pub(super) mod telemetry;
 use super::*;
 use chrono::{DateTime, Local};
 
@@ -46,21 +47,67 @@ pub(super) fn cpu(v: &V) -> String {
 pub(super) fn running(c: &V) -> bool {
     c["state"] == "running"
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ServiceHealth {
+    Healthy,
+    Unchecked,
+    Starting,
+    Failed,
+    Stopped,
+    Unknown,
+}
+
+/// "running" only says the process exists (used for terminal / stop permissions).
+/// Keep health decisions shared between cards, filters and Android transitions.
+pub(super) fn service_health(c: &V) -> ServiceHealth {
+    use ServiceHealth::*;
+    match s(&c["state"]) {
+        "running" => match s(&c["health"]) {
+            "healthy" => Healthy,
+            "starting" => Starting,
+            "unhealthy" => Failed,
+            "" | "none" => Unchecked,
+            _ => Unknown,
+        },
+        "restarting" | "dead" => Failed,
+        "exited" | "created" | "paused" => Stopped,
+        _ => Unknown,
+    }
+}
+
+pub(super) const FILTERS: [&str; 7] = [
+    "Tous les états",
+    "Sains",
+    "À l’arrêt",
+    "Défaillants",
+    "Démarrage",
+    "Sans sonde",
+    "Inconnus",
+];
+pub(super) fn matches_state(c: &V, filter: usize) -> bool {
+    use ServiceHealth::*;
+    filter == 0
+        || [Healthy, Stopped, Failed, Starting, Unchecked, Unknown].get(filter - 1)
+            == Some(&service_health(c))
+}
+pub(super) fn available(c: &V) -> bool {
+    matches!(
+        service_health(c),
+        ServiceHealth::Healthy | ServiceHealth::Unchecked
+    )
+}
 pub(super) fn status(c: &V, t: Theme) -> (&'static str, Color32) {
-    if c["health"] == "unhealthy" {
-        ("Défaillant", RED)
-    } else if c["state"] == "restarting" {
-        ("Redémarrage", RED)
-    } else if c["state"] == "paused" {
-        ("En pause", t.muted)
-    } else if running(c) {
-        if c["health"] == "starting" {
-            ("Démarrage", t.primary)
-        } else {
-            ("En ligne", t.green)
-        }
-    } else {
-        ("Arrêté", t.muted)
+    use ServiceHealth::*;
+    let bad = t.danger();
+    match service_health(c) {
+        Failed if c["state"] == "restarting" => ("Redémarrage", bad),
+        Failed => ("Défaillant", bad),
+        Starting => ("Démarrage", t.primary),
+        Stopped if c["state"] == "paused" => ("En pause", t.muted),
+        Stopped => ("Arrêté", t.muted),
+        Healthy => ("Sain", t.green),
+        Unchecked => ("Sans sonde", t.body),
+        Unknown => ("Inconnu", t.muted),
     }
 }
 fn line(ui: &Ui, a: Pos2, b: Pos2, c: Color32) {
@@ -413,8 +460,7 @@ impl Pilot {
                     false,
                 );
                 if p.x - top.left() > 530. {
-                    let warn = self.state.errors.contains_key("live")
-                        || self.state.errors.contains_key("inventory");
+                    let warn = self.state.sampling_warning().is_some();
                     pill(
                         ui,
                         p - vec2(292., 12.),
@@ -425,7 +471,7 @@ impl Pilot {
                         } else {
                             "En direct"
                         },
-                        if warn { RED } else { t.green },
+                        if warn { t.danger() } else { t.green },
                     );
                 }
                 let mut u = child(ui, Rect::from_min_max(top.left_bottom(), area.max), "body");
@@ -435,9 +481,10 @@ impl Pilot {
                     .show(&mut u, |ui| {
                         ui.spacing_mut().item_spacing.y = gap;
                         ui.set_width(w);
-                        for k in ["inventory", "live"] {
+                        self.state.sampling_notice(ui, t);
+                        for k in ["inventory", "hostLive", "live"] {
                             if let Some(e) = self.state.errors.get(k) {
-                                ui.colored_label(RED, e);
+                                ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), e);
                             }
                         }
                         match self.state.page {
@@ -464,19 +511,6 @@ impl Pilot {
             self.logout("")
         }
     }
-    fn samples(&self) -> Vec<&V> {
-        let st = &self.state;
-        let start = st
-            .series
-            .front()
-            .and_then(|v| v["time"].as_i64())
-            .unwrap_or(i64::MAX);
-        arr(&st.past)
-            .iter()
-            .filter(|s| s["time"].as_i64().is_some_and(|t| t < start))
-            .chain(st.series.iter())
-            .collect()
-    }
     fn metrics(&mut self, ui: &mut Ui, t: Theme, gap: f32) {
         let h = if ui.ctx().content_rect().height() < 800. {
             128.
@@ -488,9 +522,13 @@ impl Pilot {
         let narrow = w < 225.;
         let mut go = None;
         let cs = arr(&self.state.inv["containers"]);
-        let up = cs.iter().filter(|c| running(c)).count();
+        let up = cs.iter().filter(|c| available(c)).count();
+        let unchecked = cs
+            .iter()
+            .filter(|c| service_health(c) == ServiceHealth::Unchecked)
+            .count();
         let v = &self.state.live;
-        let all = self.samples();
+        let all = self.state.selected_samples();
         for (i, (ico, name, color, val, note)) in [
             (
                 "Cpu",
@@ -521,10 +559,14 @@ impl Pilot {
                 "Conteneurs",
                 GREEN,
                 format!("{up} / {}", cs.len()),
-                if up == cs.len() {
-                    "Tous en ligne".to_string()
+                if cs.is_empty() {
+                    "Aucun service".to_owned()
+                } else if up != cs.len() {
+                    format!("{} à vérifier", cs.len() - up)
+                } else if unchecked > 0 {
+                    format!("{unchecked} sans sonde")
                 } else {
-                    format!("{} à l’arrêt", cs.len() - up)
+                    "Tous sains".to_owned()
                 },
             ),
         ]
@@ -604,7 +646,7 @@ impl Pilot {
                             sz - 4.,
                         ),
                         3,
-                        if running(c) { GREEN } else { t.line },
+                        status(c, t).1,
                     );
                 }
             }
@@ -782,30 +824,18 @@ impl Pilot {
             w - if kind == 0 { 59. } else { 105. },
             h - 128.,
         );
-        let time = |v: &V| v["time"].as_i64().unwrap_or_default();
-        let all = self.samples();
-        let start = all.first().map(|v| time(v)).unwrap_or_default();
-        let end = all.last().map(|v| time(v)).unwrap_or_default();
-        let mut top: f64 = if kind == 0 { 100. } else { 1. };
-        let rows: Vec<_> = all
+        let data = self.state.chart_points(kind);
+        let start = data.first().map_or(0, |p| p.time);
+        let end = data.last().map_or(0, |p| p.time);
+        let mut top = data
             .iter()
-            .map(|s| {
-                let data = if !self.state.source.is_empty() && s["containers"].is_object() {
-                    &s["containers"][short(&self.state.source)]
-                } else {
-                    s
-                };
-                let pair = match kind {
-                    0 => [data["cpu"].as_f64(), ratio(data, "ram")],
-                    1 => [data["rx"].as_f64(), data["tx"].as_f64()],
-                    _ => [data["read"].as_f64(), data["write"].as_f64()],
-                };
-                for v in pair.iter().flatten() {
-                    top = top.max(*v)
-                }
-                (time(s), pair)
-            })
-            .collect();
+            .flat_map(|p| p.mean.iter().chain(&p.peak))
+            .flatten()
+            .copied()
+            .fold(if kind == 0 { 100. } else { 1. }, f64::max);
+        if let Some(caption) = telemetry::graph_caption(&data, kind, None) {
+            ellipsis(ui, at(r, 0., 36.), w - 2., &caption, 11., t.muted, false);
+        }
         if kind != 0 {
             top *= 1.08
         }
@@ -880,25 +910,35 @@ impl Pilot {
         for j in 0..2 {
             let mut points = Vec::new();
             let mut last = start;
-            for (stamp, pair) in &rows {
+            for point in &data {
+                let stamp = point.time;
+                let pair = point.mean;
                 if stamp - last > gap || pair[j].is_none() {
                     trend(ui, &points, a.bottom(), colors[j]);
                     points.clear()
                 }
                 if let Some(v) = pair[j] {
-                    points.push(pos2(x(*stamp), a.bottom() - a.height() * (v / top) as f32));
+                    let pos = pos2(x(stamp), a.bottom() - a.height() * (v / top) as f32);
+                    points.push(pos);
+                    if let Some(peak) = point.peak[j].filter(|n| *n > v) {
+                        let apogee = pos2(pos.x, a.bottom() - a.height() * (peak / top) as f32);
+                        line(ui, pos, apogee, colors[j].gamma_multiply(0.55));
+                        ui.painter().circle_filled(apogee, 1.8, colors[j]);
+                    }
                 }
-                last = *stamp;
+                last = stamp;
             }
             trend(ui, &points, a.bottom(), colors[j]);
         }
         let hover = ui.interact(a, ui.id().with("chart-hover"), Sense::hover());
         if let Some(cursor) = hover.hover_pos()
-            && let Some((ts, vals)) = rows
+            && let Some(point) = data
                 .iter()
-                .min_by_key(|(ts, _)| (cursor.x - x(*ts)).abs() as i32)
+                .min_by_key(|p| (cursor.x - x(p.time)).abs() as i32)
         {
-            line(ui, pos2(x(*ts), a.top()), pos2(x(*ts), a.bottom()), t.muted);
+            let ts = point.time;
+            let vals = point.mean;
+            line(ui, pos2(x(ts), a.top()), pos2(x(ts), a.bottom()), t.muted);
             hover.on_hover_ui(|ui| {
                 ui.label(clock(&json!(ts), "%d/%m • %H:%M:%S"));
                 for j in 0..2 {
@@ -906,6 +946,14 @@ impl Pilot {
                         colors[j],
                         format!("{}   {}", names[j], vals[j].map(fmt).unwrap_or("—".into())),
                     );
+                    if let (Some(peak), Some(valid), Some(expected)) =
+                        (point.peak[j], point.valid[j], point.expected)
+                    {
+                        ui.label(format!(
+                            "Maximum {} · {valid}/{expected} mesures",
+                            fmt(peak)
+                        ));
+                    }
                 }
             });
         }
@@ -929,19 +977,15 @@ impl Pilot {
                     return true;
                 }
                 let st = &self.state;
-                (match st.state {
-                    1 => running(c),
-                    2 => !running(c),
-                    3 => c["health"] == "unhealthy",
-                    _ => true,
-                }) && (st.group.is_empty() || c["project"] == st.group)
+                matches_state(c, st.state)
+                    && (st.group.is_empty() || c["project"] == st.group)
                     && ["name", "image", "project"]
                         .iter()
                         .any(|k| s(&c[k]).to_lowercase().contains(&st.query.to_lowercase()))
             })
             .collect::<Vec<_>>();
         if compact {
-            list.sort_by_key(|c| !(c["health"] == "unhealthy" || c["state"] == "restarting"))
+            list.sort_by_key(|c| service_health(c) != ServiceHealth::Failed)
         }
         let n = if compact {
             list.len().min(5)
@@ -1007,11 +1051,11 @@ impl Pilot {
                             ui.selectable_value(&mut self.state.group, name.to_string(), name);
                         }
                     });
-                let labels = ["Tous les états", "En ligne", "À l’arrêt", "Défaillants"];
+                let labels = FILTERS;
                 ComboBox::from_id_salt("state").width(133.).show_index(
                     ui,
                     &mut self.state.state,
-                    4,
+                    labels.len(),
                     |i| labels[i],
                 );
             });
@@ -1177,6 +1221,13 @@ impl Pilot {
                 settings = btn(ui, "Suivi continu")
             });
         });
+        if src != self.state.source {
+            self.state.source = src;
+            self.new_history();
+            // The new selection, its tiles and graph must be painted together.
+            ui.ctx().request_repaint();
+            return;
+        }
         let v = &self.state.live;
         let m = if c.is_some() {
             &v["containers"][short(&self.state.source)]
@@ -1221,17 +1272,15 @@ impl Pilot {
             label(ui, at(card, 18., 25.), k, 13., t.muted, false);
             label(ui, at(card, 18., 62.), value, 21., t.text, true);
         }
-        if src != self.state.source {
-            self.state.source = src;
-            self.new_history()
-        }
+
         let r = ui.allocate_space(vec2(ui.available_width(), 365.)).1;
         self.graph(ui, t, r);
         if let Some(e) = self.state.errors.get("history") {
             ui.colored_label(t.muted, e);
         }
+        ui.label(self.state.coverage_label());
         ui.label(
-            "Relevés toutes les 3 secondes. Pour un conteneur, 100 % de CPU correspond à un cœur.",
+            "Traits verticaux vers les pics. Pour un conteneur, 100 % de CPU correspond à un cœur.",
         );
         if settings {
             self.go(Page::Settings)
@@ -1312,8 +1361,9 @@ impl Pilot {
         }
     }
     fn storage(&mut self, ui: &mut Ui, t: Theme) {
+        telemetry::volume_cards(ui, t, &self.state.live);
         if let Some(e) = self.state.errors.get("storage") {
-            ui.colored_label(RED, e);
+            ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), e);
             return;
         }
         let st = &mut self.state;
@@ -1473,17 +1523,18 @@ impl Pilot {
             logout = btn(ui, "Déconnexion");
         });
         self.ssh_root_settings(ui, t);
+        self.operations_ui(ui, t);
         #[cfg(target_os = "android")]
         if !self.demo() {
             self.notification_settings(ui, t);
         }
         t.panel().show(ui,|ui|{
         ui.set_width(ui.available_width());heading(ui,"Suivi continu");
-        ui.label("Un relevé par minute pendant 7 jours, puis une moyenne par heure jusqu’à 30 jours. La collecte continue quand le PC est éteint.");
+        ui.label("Un relevé par minute pendant 7 jours, puis moyennes, pics et couverture par heure jusqu’à 30 jours. La collecte continue quand le PC est éteint.");
         let c=&self.state.collector;
-        if let Some(error)=self.state.errors.get("collector"){ui.colored_label(RED,error);}
+        if let Some(error)=self.state.errors.get("collector"){ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(),error);}
         if !c.is_null(){
-            ui.colored_label(if c["active"]==true{t.green}else{t.muted},s(&c["detail"]));
+            ui.colored_label(if c["active"]==true && c["fresh"]==true{t.green}else if c["active"]==true{if t.dark{rgb(0xff9aa9)}else{RED}}else{t.muted},s(&c["detail"]));
             if c["last"].is_number(){ui.label(format!("Dernier relevé le {}",clock(&c["last"],"%d/%m/%Y à %H:%M")));}
             let installed=c["installed"]==true;let caption=if installed{"Mettre à jour"}else{"Installer le collecteur"};
             ui.add_enabled_ui(!self.busy(),|ui|ui.horizontal(|ui|{

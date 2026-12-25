@@ -14,7 +14,26 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    if: github.event.deleted != true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Contrôler les dépendances et la version
+        env:
+          RUSTUP_TOOLCHAIN: 1.101.0
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
+          fi
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit
   agent:
+    needs: preflight
     if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     strategy:
       matrix:
@@ -31,9 +50,9 @@ jobs:
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools
-          rustup toolchain install stable --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
-          cargo +stable test --locked -p dockpilot-agent
-          cargo +stable build --release --locked -p dockpilot-agent --target ${{ matrix.arch }}-unknown-linux-musl
+          rustup toolchain install 1.101.0 --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+          cargo +1.101.0 test --locked -p dockpilot-agent
+          cargo +1.101.0 build --release --locked -p dockpilot-agent --target ${{ matrix.arch }}-unknown-linux-musl
           cp target/${{ matrix.arch }}-unknown-linux-musl/release/dockpilot-agent dockpilot-agent-${{ matrix.arch }}
           file dockpilot-agent-${{ matrix.arch }}
           ! readelf -l dockpilot-agent-${{ matrix.arch }} | grep -q INTERP
@@ -45,27 +64,37 @@ jobs:
           retention-days: 2
 
   desktop:
+    needs: agent
     if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: agent-*
+          merge-multiple: true
+          path: target/agents
       - name: Tester et compiler en Rust natif
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            Invoke-WebRequest https://win.rustup.rs/aarch64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
-            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-pc-windows-msvc/rustup-init.exe -OutFile $installer
+            if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '0d1c9c7694cc96d5d578fbc014b0dad3ee9672759a8647e2db36198ba9fa8297') {
+              throw "Empreinte de rustup-init inconnue."
+            }
+            & $installer -y --profile minimal --default-toolchain none
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:PATH = "$HOME\.cargo\bin;$env:PATH"
           }
-          rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
+          rustup toolchain install 1.101.0-aarch64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable-aarch64-pc-windows-msvc test -p dockpilot --locked --release --target aarch64-pc-windows-msvc
+          cargo +1.101.0-aarch64-pc-windows-msvc test -p dockpilot --locked --release --target aarch64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable-aarch64-pc-windows-msvc build -p dockpilot --locked --release --target aarch64-pc-windows-msvc
+          cargo +1.101.0-aarch64-pc-windows-msvc build -p dockpilot --locked --release --target aarch64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $exe = "target/aarch64-pc-windows-msvc/release/dockpilot.exe"
           $pe = [IO.File]::ReadAllBytes((Resolve-Path $exe))
@@ -73,6 +102,9 @@ jobs:
           New-Item -Type Directory -Path build
           Copy-Item $exe build/DockPilot.exe
           Copy-Item README.md build/
+          Copy-Item docs build/docs -Recurse
+          New-Item -ItemType Directory -Path build/agent
+          Copy-Item agent/observer build/agent/observer -Recurse
           Copy-Item assets/*LICENSE* build/
       - name: Vérifier l’ouverture et la fermeture de la fenêtre ARM64
         shell: pwsh
@@ -125,7 +157,8 @@ jobs:
           if [[ ! -d "$ANDROID_NDK_HOME" || ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865"
           fi
-          rustup target add "$TARGET"
+          rustup toolchain install 1.101.0 --profile minimal --target "$TARGET"
+          export RUSTUP_TOOLCHAIN=1.101.0
           bash android/build.sh "$ABI"
       - name: Tester l’APK ARM64 sur Android 15
         timeout-minutes: 10
@@ -230,6 +263,7 @@ jobs:
         shell: pwsh
         env:
           PFX: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          EXPECTED_CERT: ${{ vars.WINDOWS_SIGNER_SHA256 }}
           PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -239,11 +273,13 @@ jobs:
           if ($real) {
             $bytes = [Convert]::FromBase64String($env:PFX)
             $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:PFX_PASSWORD, [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet)
+            if ($env:EXPECTED_CERT -notmatch '^[0-9a-fA-F]{64}$' -or $cert.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256) -ne $env:EXPECTED_CERT) { throw 'Certificat Windows inattendu ou empreinte non définie' }
             if (-not $cert.HasPrivateKey) { throw 'Clé de signature indisponible' }
             $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
             if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) { throw "Échec de signature ou horodatage ($($signature.Status))" }
             'Signature Authenticode vérifiée et horodatée.' >> $env:GITHUB_STEP_SUMMARY
           } else {
+            if ($env:EXPECTED_CERT) { throw 'Certificat de production attendu, signature de test refusée.' }
             $cert = New-SelfSignedCertificate -Subject 'CN=DockPilot Test Build' -Type CodeSigningCert -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddMonths(6)
             $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256
             'Signature de test auto-signée. Windows ne reconnaîtra pas cet éditeur. Ne pas ajouter le certificat aux autorités de confiance.' | Set-Content DockPilot/SIGNATURE-TEST.txt
@@ -296,10 +332,67 @@ jobs:
             provenance.jsonl
           if-no-files-found: error
 
+  upgrade-windows:
+    name: Vérifier le remplacement du ZIP sur Windows ARM64
+    needs: sign
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DockPilot-distribution
+      - name: Conserver le profil pendant la mise à jour portable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'profil-de-recette'
+          New-Item -ItemType Directory -Path "$env:APPDATA/DockPilot" -Force
+          $profileFile = "$env:APPDATA/DockPilot/servers.json"
+          '{"trusted":{},"last":{"host":"192.0.2.1","port":22,"user":"fixture"}}' | Set-Content -Encoding utf8NoBOM $profileFile
+          $saved = (Get-FileHash $profileFile).Hash
+          Expand-Archive DockPilot-Windows-ARM64.zip -DestinationPath update
+          $dir = Resolve-Path 'update/DockPilot'
+          $app = Start-Process -FilePath "$dir/DockPilot.exe" -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw 'Application arrêtée prématurément.' }
+            } until (($app.MainWindowTitle -eq 'DockPilot' -and $app.Responding) -or (Get-Date) -ge $deadline)
+            if ($app.MainWindowTitle -ne 'DockPilot' -or -not $app.CloseMainWindow() -or -not $app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw 'Échec après mise à jour.' }
+          } finally {
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+          if ((Get-FileHash $profileFile).Hash -ne $saved) { throw 'Profil altéré par le remplacement.' }
+
+  upgrade-android:
+    name: Installer la mise à jour signée sur Android 15
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: DockPilot-distribution
+      - name: Vérifier la clé et retrouver la version installée
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_APK: ${{ runner.temp }}/previous.apk
+        run: |
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"
+          fi
+          bash android/verify-update.sh
+      - name: Installer par-dessus la version précédente
+        run: bash android/emulator.sh --upgrade
+
   publish:
     name: Publier la Release du tag
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
-    needs: [sign, apk]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted && !contains(github.ref_name, '-recette.')
+    needs: [sign, apk, upgrade-windows, upgrade-android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -16,6 +16,11 @@ inspect() {
   fi
 }
 inspect "$apk"
+# Pin the public certificate of the permanent Android identity independently of release order.
+if [[ "$GITHUB_REPOSITORY" == CorbetQ/DockPilot && "$fp" != f61a42f626131d1b2238619c468f90fc346ebf0b4f9763d798724fe070c69b24 ]]; then
+  echo '::error::Certificat Android permanent inattendu.' >&2
+  exit 1
+fi
 current_fp=$fp
 current_code=$code
 # v2.1.0 is the only pre-transition build. Exempt exactly its original release asset.
@@ -40,3 +45,6 @@ if [[ "${1:-}" != --certificate-only ]] && (( current_code <= code )); then
   exit 1
 fi
 echo "Certificat identique à celui de la dernière distribution Android."
+if [[ -n "${PREVIOUS_APK:-}" ]]; then
+  cp "$work/previous.apk" "$PREVIOUS_APK"
+fi

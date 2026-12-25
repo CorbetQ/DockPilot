@@ -10,7 +10,11 @@ use std::{cell::RefCell, io::Read, path::PathBuf, sync::OnceLock};
 mod insets;
 pub(crate) use insets::fit_screen;
 pub mod biometric;
+mod copies;
+pub(crate) use copies::local_copies;
+mod local;
 mod notifications;
+pub use local::{pick_ssh_key, take_ssh_key, tap};
 pub use notifications::{
     monitoring_active, notifications_enabled, notify, open_notification_settings,
     request_notifications, start_monitoring, stop_monitoring,
@@ -60,12 +64,19 @@ pub fn agent(arch: &str) -> anyhow::Result<Vec<u8>> {
     Ok(binary)
 }
 
-pub fn download_path(name: &str) -> Option<PathBuf> {
-    let dir = ACTIVITY
+fn download_directory() -> Option<PathBuf> {
+    ACTIVITY
         .with_borrow(|a| a.as_ref()?.external_data_path())
-        .or_else(data_dir)?
-        .join("Download");
+        .or_else(data_dir)
+        .map(|dir| dir.join("Download"))
+}
+
+pub fn download_path(name: &str) -> Option<PathBuf> {
+    let dir = download_directory()?;
     std::fs::create_dir_all(&dir).ok()?;
+    if !dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
     let name = std::path::Path::new(name).file_name()?.to_str()?;
     let path = dir.join(name);
     if !path.exists() {

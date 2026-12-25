@@ -4,6 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::FileTypeExt;
 
+pub(super) mod recovery;
 mod scan;
 mod stream;
 #[cfg(test)]
@@ -148,7 +149,12 @@ impl Plan {
                 "bytes":bytes, "sha256":hash,"mounts":source.mounts}),
             );
         }
-        let manifest = json!({"version":1,"archives":archives,"skipped":self.skipped});
+        let config = recovery::configuration(dir)?;
+        for (file, hash) in &config {
+            sums.push_str(&format!("{hash}  {file}\n"));
+        }
+        let manifest =
+            json!({"version":1,"archives":archives,"skipped":self.skipped,"configuration":config});
         let data = serde_json::to_string_pretty(&manifest)?;
         let path = dir.join("data.json");
         write_file(&path, &data, None)?;

@@ -36,6 +36,9 @@ fn excerpts(ui: &mut Ui, t: Theme, proc: &Procedure, notes: &str, step: &advisor
         if step.lines.binary_search(&(i + 1)).is_ok() {
             if source != previous {
                 ui.colored_label(t.primary, source);
+                if let Some(doc) = proc.sources.iter().find(|doc| doc.tag == source) {
+                    link(ui, "Vérifier sur GitHub", &doc.url);
+                }
                 previous = source;
             }
             mono(ui, &format!("{number}  {line}"), t.body);
@@ -213,6 +216,31 @@ impl Migration {
 
     fn sources(&self, ui: &mut Ui, t: Theme) {
         let proc = &self.procedure;
+        let target = s(&self.preview["target"]);
+        let uncertain = self
+            .checks
+            .iter()
+            .filter(|c| c.step.evidence == advisor::Evidence::Ambiguous)
+            .map(|c| c.step.lines.len())
+            .sum::<usize>();
+        if let Some(date) = proc.reading_date() {
+            caption(ui, t, &format!("Dépôt consulté le {date} · cible {target}"));
+        }
+        match proc.correspondence(target) {
+            Err(reason) => warning(ui, t, reason),
+            Ok(()) => {
+                ui.label(format!("Notes de version concordantes · {target}"));
+            }
+        }
+        if uncertain != 0 {
+            warning(
+                ui,
+                t,
+                &format!(
+                    "{uncertain} ligne(s) à vérifier manuellement. La classification locale peut se tromper."
+                ),
+            );
+        }
         if !proc.sources.is_empty() {
             ui.label(
                 RichText::new("Consignes importées  ·  IA locale")
@@ -364,6 +392,13 @@ impl Migration {
                     RichText::new(step.title).font(font(14., true)).color(color),
                 );
                 ui.label(step.detail);
+                let label = match step.evidence {
+                    advisor::Evidence::Reference => "Extrait classé localement · à confirmer",
+                    advisor::Evidence::Local => "Conseil local · aucune ligne associée",
+                    advisor::Evidence::Ambiguous => "Interprétation incertaine · contrôle manuel",
+                    advisor::Evidence::Recheck => "Validation humaine obligatoire",
+                };
+                caption(ui, t, label);
                 if !step.lines.is_empty() {
                     ui.collapsing(
                         if step.lines.len() == 1 {

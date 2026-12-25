@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Run the ARM64 package with a disposable test signature via Android 15 ARM translation.
 set -euo pipefail
-cd "$(dirname "$0")/../target/android/arm64-v8a"
+cd "$(dirname "$0")/.."
+apk="$PWD/DockPilot-Android-ARM64.apk"
+mkdir -p target/android/arm64-v8a
+cd target/android/arm64-v8a
 tools="$ANDROID_HOME/build-tools/35.0.0"
 tools_dir="$ANDROID_HOME/cmdline-tools/latest/bin"
 if [[ ! -x "$tools_dir/sdkmanager" ]]; then
@@ -21,9 +24,11 @@ emulator -list-avds | grep -Fx DockPilotTest
 if [[ ! -w /dev/kvm && "${GITHUB_ACTIONS:-}" == true ]]; then
   sudo chown "$(id -un)" /dev/kvm
 fi
+if [[ "${1:-}" != --upgrade ]]; then
 keytool -genkeypair -keystore test.p12 -alias emulator -keyalg RSA -validity 2 \
   -storepass android -dname "CN=Emulator"
 "$tools/apksigner" sign --ks test.p12 --ks-pass pass:android --out test.apk unsigned.apk
+fi
 emulator -avd DockPilotTest -port 5554 -no-window -gpu swiftshader -no-audio -no-snapshot -no-boot-anim -no-metrics -camera-back none > emulator.log 2>&1 &
 emu=$!
 finish_emulator() {
@@ -49,6 +54,23 @@ adb shell svc power stayon true
 adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
+if [[ "${1:-}" == --upgrade ]]; then
+  if [[ -s "$RUNNER_TEMP/previous.apk" ]]; then
+    timeout 60 adb install "$RUNNER_TEMP/previous.apk"
+    adb shell pm grant com.corbetq.dockpilot android.permission.POST_NOTIFICATIONS
+    uid_before=$(adb shell pm list packages -U com.corbetq.dockpilot)
+    timeout 60 adb install -r "$apk"
+    test "$uid_before" = "$(adb shell pm list packages -U com.corbetq.dockpilot)"
+    adb shell dumpsys package com.corbetq.dockpilot | grep 'android.permission.POST_NOTIFICATIONS: granted=true'
+  else
+    timeout 60 adb install "$apk"
+  fi
+  timeout 60 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
+  sleep 12
+  adb shell pidof com.corbetq.dockpilot
+  adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'
+  exit 0
+fi
 timeout 60 adb install test.apk
 adb shell pm grant com.corbetq.dockpilot android.permission.POST_NOTIFICATIONS
 adb shell wm dismiss-keyguard
@@ -80,14 +102,15 @@ def rows(x, color):
         return all(abs(a - b) <= 2 for a,b in zip(pixels[offset:offset+3], color))
     return [y for y in range(h) if matches(4 * (y*w+x))]
 content = rows(5, (246,248,252))
-active = rows(145, (236,242,255))
+# First launch selects the observer tab on the right.
+active = rows(922, (236,242,255))
 assert content[0] >= 40 and content[-1] < h-20, "No reserved area for system bars"
 assert len(active) > 40, "Account selector not found"
 print(content[0], active[len(active)//2])
 PYTHON
 )
 header=$((top + 82))
-adb shell input tap 725 "$tab"
+adb shell input tap 540 "$tab"
 sleep 2
 adb exec-out screencap -p > standard-root.png
 adb exec-out screencap > "$RUNNER_TEMP/standard.raw"
@@ -132,3 +155,14 @@ timeout 40 bash -c '
     sleep 2
   done'
 adb shell pidof com.corbetq.dockpilot
+
+# Bring the existing activity back after the foreground demo service completes.
+# Android may evict a background app, in which case a clean login view is valid.
+timeout 45 adb shell am start --activity-reorder-to-front -n com.corbetq.dockpilot/android.app.NativeActivity
+timeout 35 bash -c '
+  until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
+    sleep 1
+  done'
+adb exec-out screencap -p > resumed.png
+adb shell pidof com.corbetq.dockpilot
+if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi

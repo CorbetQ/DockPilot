@@ -242,6 +242,27 @@ fn healthy(docker: &impl Runtime, id: &str) -> Result<()> {
     bail!("Le contrôle de santé reste en attente.")
 }
 
+// From the first start request onward an error, even a lost reply from
+// Docker, does not prove that the candidate did not migrate external data.
+#[derive(Debug)]
+pub(super) struct RecoveryRequired(String);
+impl std::fmt::Display for RecoveryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RecoveryRequired {}
+
+fn suspended(docker: &impl Runtime, id: &str) -> bool {
+    docker.inspect(id).is_ok_and(|v| {
+        v["Id"] == id
+            && v["State"]["Running"] == false
+            && v["State"]["Restarting"] != true
+            && matches!(text(&v["State"]["Status"]), "exited" | "created")
+            && restart_arg(&v).is_ok_and(|mode| mode == "no")
+    })
+}
+
 pub(super) fn replace(
     docker: &impl Runtime,
     info: &Value,
@@ -331,12 +352,23 @@ pub(super) fn replace(
         Ok(())
     })();
     if let Err(failure) = swap {
+        if started {
+            // Keep both containers (including logs) and the original volumes.
+            // Neither automatic restart nor reverting the tag is safe here.
+            let _ = docker.run(&["update", "--restart=no", &next]);
+            let _ = docker.run(&["stop", &next]);
+            let state = if suspended(docker, &next) && suspended(docker, cid) {
+                "Les deux versions sont arrêtées, redémarrage automatique désactivé."
+            } else {
+                "Suspension incomplète. Contrôlez immédiatement les deux conteneurs."
+            };
+            return Err(RecoveryRequired(format!(
+                "{failure} {state} Retour automatique suspendu. Les données ont pu changer. Nouvelle version : {name}. Ancienne version : {backup}. Vérifiez les journaux et la compatibilité des données avant toute relance. Testez la copie dans Sauvegardes."
+            )).into());
+        }
         // Never use -v or delete an unknown resource. Continue all safe restoration
         // steps even if one of them fails, but never start two writers on one volume.
         let mut ok = true;
-        if started {
-            let _ = docker.run(&["stop", &next]);
-        }
         let removed = docker.run(&["rm", &next]).is_ok();
         ok &= removed;
         if renamed

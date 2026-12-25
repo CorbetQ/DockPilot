@@ -35,6 +35,18 @@ impl Pilot {
         #[cfg(not(target_os = "android"))]
         let saved = false;
         let form = &mut self.form;
+        #[cfg(target_os = "android")]
+        if let Some(picked) = android::take_ssh_key() {
+            match picked {
+                Ok(key) if form.by_key && !form.loading => {
+                    form.key.zeroize();
+                    form.key = key;
+                    form.error.clear();
+                }
+                Ok(mut key) => key.zeroize(),
+                Err(error) => form.error = error,
+            }
+        }
         CentralPanel::default()
             .frame(Frame::new().fill(t.bg))
             .show(ctx, |ui| {
@@ -54,14 +66,14 @@ impl Pilot {
                         let top = ui.allocate_space(vec2(w, 60.)).1;
                         brand(ui, t, top.left_center() - vec2(0., 18.));
                         let help = Rect::from_center_size(
-                            top.right_center() - vec2(21., 0.),
-                            vec2(44., 44.),
+                            top.right_center() - vec2(24., 0.),
+                            vec2(48., 48.),
                         );
                         icon(ui, "CircleHelp", help.center(), 22., t.muted);
                         if hit(ui, help, "help").clicked() {
                             form.help = !form.help;
                         }
-                        let test = Rect::from_center_size(top.right_center() - vec2(80., 0.), vec2(65., 44.));
+                        let test = Rect::from_center_size(top.right_center() - vec2(82., 0.), vec2(65., 48.));
                         centered(ui, test.center(), "Démo", 14., t.primary, true);
                         if !form.loading && hit(ui, test, "demo").clicked() {demo = true;}
                         if form.help {
@@ -102,11 +114,17 @@ impl Pilot {
                         t.panel().inner_margin(16).show(ui, |ui| {
                             ui.set_width(w - 34.);
                             ui.spacing_mut().item_spacing = vec2(8., 8.);
-                            ui.spacing_mut().interact_size.y = 42.;
-                            heading(ui, "Connexion SSH");
+                            ui.spacing_mut().interact_size.y = 48.;
+                            ui.horizontal_wrapped(|ui|{
+                                heading(ui, "Connexion SSH");
+                                if ui.add_enabled(!form.loading,Button::new("Profils")).clicked(){form.open_profiles();}
+                            });
                             ui.add_enabled_ui(!form.loading, |ui| {
-                                let access = ui.allocate_space(vec2(ui.available_width(), 46.)).1;
+                                let access = ui.allocate_space(vec2(ui.available_width(), 48.)).1;
                                 form.access_tabs(ui,t,access);
+                                if form.access==access::Mode::Observe{ui.small(access::OBSERVE_HELP);}
+                                if form.rotation.is_some(){ui.label("Réassociation en attente · Profils pour annuler");}
+                                if !form.name.is_empty(){ui.small(format!("Profil · {}",form.name));}
                                 ui.horizontal_top(|ui| {
                                     let width = ui.available_width() - 83.;
                                     ui.vertical(|ui| {
@@ -127,12 +145,12 @@ impl Pilot {
                                 let direct = form.access == access::Mode::Direct;
                                 entry(ui, if direct {"Identifiant SSH"} else {"Compte standard"}, &mut form.user, if direct {"root"} else {"alex"}, false);
                                 ui.add_space(3.);
-                                let tabs = ui.allocate_space(vec2(ui.available_width(), 46.)).1;
+                                let tabs = ui.allocate_space(vec2(ui.available_width(), 54.)).1;
                                 ui.painter()
                                     .rect(tabs, 11, t.bg, (1., t.line), StrokeKind::Inside);
                                 for (i, title) in ["Mot de passe", "Clé SSH"].iter().enumerate() {
                                     let half = tabs.width() / 2.;
-                                    let b = box_at(tabs, i as f32 * half + 3., 3., half - 6., 40.);
+                                    let b = box_at(tabs, i as f32 * half + 3., 3., half - 6., 48.);
                                     let active = form.by_key == (i == 1);
                                     if active {
                                         ui.painter().rect(
@@ -158,13 +176,18 @@ impl Pilot {
                                 if form.by_key {
                                     #[cfg(target_os = "android")]
                                     {
+                                        if mobile::action(ui,if form.key.is_empty(){"Importer la clé SSH"} else {"Remplacer la clé importée"},Some(BLUE))
+                                            && !android::pick_ssh_key()
+                                        {
+                                            form.error="Sélecteur de fichiers indisponible.".into();
+                                        }
                                         if ui
                                             .add_sized(
-                                                [ui.available_width(), 44.],
+                                                [ui.available_width(), 48.],
                                                 Button::new(if form.key.is_empty() {
                                                     "Coller la clé privée SSH"
                                                 } else {
-                                                    "Clé chargée · Remplacer"
+                                                    "Remplacer par collage"
                                                 }),
                                             )
                                             .clicked()
@@ -216,13 +239,13 @@ impl Pilot {
                                         form.password = password;
                                     }
                                 });
-                                if !direct {
+                                if form.access.elevated() {
                                     ui.separator();
-                                    let line = ui.allocate_space(vec2(ui.available_width(), 40.)).1;
+                                    let line = ui.allocate_space(vec2(ui.available_width(), 48.)).1;
                                     label(ui, line.left_center(), "Passage root", 13., t.text, true);
                                     let right = line.right_center();
                                     ui.painter().rect_filled(rect(right - vec2(147., 19.),147.,38.),9,t.soft);
-                                    form.access_button(ui,t,rect(right-vec2(151.,21.),146.,42.));
+                                    form.access_button(ui,t,rect(right-vec2(151.,24.),146.,48.));
                                     if form.access == access::Mode::Su {
                                         ui.small("La connexion SSH se fait d’abord avec le compte standard, puis avec su - root.");
                                     } else if form.access == access::Mode::Sudo && !form.by_key {
@@ -262,7 +285,7 @@ impl Pilot {
                             ui.add_enabled_ui(!form.loading, |ui| {
                                 connect |= ui
                                     .add_sized(
-                                        [ui.available_width(), 47.],
+                                        [ui.available_width(), 48.],
                                         Button::new(RichText::new(label).color(WHITE).size(15.))
                                             .fill(BLUE)
                                             .corner_radius(11),
@@ -360,5 +383,104 @@ mod tests {
             tap(&mut app, width * 0.3, height - 48.);
             assert!(app.state.page == Page::Containers);
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_flow {
+    use super::*;
+    use egui::{Event, epaint::Shape};
+
+    fn labels(shapes: &[Shape], out: &mut Vec<(String, Pos2)>) {
+        for shape in shapes {
+            match shape {
+                Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), t.pos + t.galley.size() * 0.5))
+                }
+                Shape::Vec(group) => labels(group, out),
+                _ => (),
+            }
+        }
+    }
+
+    #[test]
+    fn new_observer_opens_profiles_and_returns_to_login_after_demo() {
+        let ctx = Context::default();
+        let mut app = Pilot::new(&ctx);
+        app.form = Login::from_profile(&V::Null);
+        let mut time = 0.;
+        let mut draw = |app: &mut Pilot, events| {
+            time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 844.))),
+                safe_area_insets: Some(SafeAreaInsets(epaint::MarginF32 {
+                    top: 31.,
+                    bottom: 24.,
+                    ..Default::default()
+                })),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.draw(ctx));
+            let shapes = output
+                .shapes
+                .into_iter()
+                .map(|shape| shape.shape)
+                .collect::<Vec<_>>();
+            let mut found = Vec::new();
+            labels(&shapes, &mut found);
+            found
+        };
+        let mut tap = |app: &mut Pilot, label: &str| {
+            for _ in 0..5 {
+                draw(app, vec![]);
+            }
+            let visible = draw(app, vec![]);
+            let pos = visible
+                .iter()
+                .find(|(t, _)| t == label)
+                .map(|p| p.1)
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                pos.y > 31. && pos.y < 820. && pos.x > 0. && pos.x < 390.,
+                "{label}: {pos:?}"
+            );
+            draw(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    }],
+                );
+            }
+            for _ in 0..4 {
+                draw(app, vec![]);
+            }
+        };
+        assert_eq!(app.form.access, access::Mode::Observe);
+        assert!(app.form.by_key);
+        tap(&mut app, "Profils");
+        assert!(app.form.profiles.is_some());
+        tap(&mut app, "Revenir au formulaire");
+        assert!(app.form.profiles.is_none());
+        tap(&mut app, "Standard puis root");
+        assert_eq!(app.form.access, access::Mode::Su);
+        assert!(app.form.user.is_empty());
+        tap(&mut app, "Lecture");
+        assert_eq!(app.form.access, access::Mode::Observe);
+        tap(&mut app, "Démo");
+        assert!(app.demo());
+        app.go(Page::Settings);
+        tap(&mut app, "Quitter la démo");
+        assert!(!app.demo());
+        assert!(app.state.remote.is_none());
+        assert!(app.form.key.is_empty() && app.form.password.is_empty());
+        tap(&mut app, "Démo");
+        assert!(app.demo());
     }
 }

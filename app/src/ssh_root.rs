@@ -17,9 +17,6 @@ fn target(status: &V) -> Option<(bool, &str, &str)> {
         return None;
     }
     match s(&status["targetMode"]) {
-        "yes" if status["password"] == true => {
-            Some((true, "Autoriser la connexion root", "ENABLE ROOT"))
-        }
         "prohibit-password" if status["pubkey"] == true => {
             Some((true, "Autoriser root par clé SSH", "ENABLE ROOT"))
         }
@@ -32,6 +29,12 @@ impl Pilot {
         if self.demo() {
             return;
         }
+        ui.label(RichText::new(self.login_target()).strong());
+        ui.small(if self.form.access==access::Mode::Observe {
+            "Lecture seule côté serveur. Les commandes administratives et le terminal exigent une nouvelle connexion."
+        }else{
+            "Administration · Expiration après 15 minutes sans activité. Une opération déjà lancée peut se terminer."
+        });
         if mobile::action(ui, "Changer de compte SSH", None) {
             self.ask("Changer de compte SSH ?", "La session et le suivi en cours vont s’arrêter. Sur l’écran de connexion, choisissez « Accès direct » ou « Standard puis root ».", "Changer de compte","changeLogin",V::Null,false);
         }
@@ -49,6 +52,9 @@ impl Pilot {
     }
 
     pub(super) fn ssh_root_settings(&mut self, ui: &mut Ui, t: Theme) {
+        if self.state.remote.as_ref().is_some_and(|r| r.is_observer()) {
+            return;
+        }
         mobile::card(ui, t, |ui| {
             heading(ui, "Accès SSH de root");
             ui.label("Pour administrer Docker, le mode « Standard puis root » suffit. L’accès direct se règle séparément sur le serveur.");
@@ -92,6 +98,9 @@ impl Pilot {
                 }
                 if status["managed"] == true {
                     ui.label(format!("Règle DockPilot pour {}", s(&status["scope"])));
+                    if status["temporary"] == true {
+                        ui.label(if status["mode"]=="yes" {"Exception temporaire en cours. Le serveur retire cette autorisation après 15 minutes."} else {"Exception expirée. Retirez la règle résiduelle pour réutiliser cette option."});
+                    }
                 }
                 if !s(&status["message"]).is_empty() {
                     ui.label(s(&status["message"]));
@@ -106,11 +115,25 @@ impl Pilot {
                         }
                     });
                 }
+                if status["canTemporaryPassword"] == true
+                    && status["standardLogin"] == true
+                    && status["managed"] == false
+                    && status["password"] == true
+                    && !s(&status["revision"]).is_empty()
+                {
+                    ui.collapsing("Exception par mot de passe",|ui|{
+                        ui.label("Une ouverture temporaire comporte un risque de sécurité. Le serveur doit disposer de systemd et d’un espace /run en mémoire. L’exception est refusée si son retrait ne peut être planifié.");
+                        ui.add_enabled_ui(!self.busy(),|ui|{
+                            if mobile::action(ui,"Autoriser pendant 15 min",None){action=Some((true,"ENABLE ROOT FOR 15 MIN"));}
+                        });
+                    });
+                }
             }
             if let Some((enable, confirm)) = action {
+                let temporary = confirm == "ENABLE ROOT FOR 15 MIN";
                 let description = if enable {
-                    let method = if status["targetMode"] == "yes" {
-                        "Le mot de passe root sera autorisé si le compte et les autres règles du serveur le permettent."
+                    let method = if temporary {
+                        "Le mot de passe root sera autorisé 15 minutes. Un minuteur serveur retirera cette règle, même si le téléphone est hors connexion. Les sessions déjà ouvertes ne sont pas fermées."
                     } else {
                         "Seule la connexion par clé sera permise. Une clé autorisée de root est nécessaire."
                     };
@@ -126,8 +149,7 @@ impl Pilot {
                         self.host()
                     )
                 };
-                let payload =
-                    json!({"enabled":enable,"revision":status["revision"],"confirm":confirm});
+                let payload = json!({"enabled":enable,"revision":status["revision"],"confirm":confirm,"temporaryPassword":temporary});
                 self.ask(
                     if enable {
                         "Autoriser root en SSH ?"
@@ -141,7 +163,7 @@ impl Pilot {
                     true,
                 );
                 if let Some(q) = &mut self.state.confirm {
-                    q.check = "root".into();
+                    q.check = if temporary { "root 15 min" } else { "root" }.into();
                 }
             } else if mobile::action(
                 ui,
@@ -165,7 +187,7 @@ mod tests {
     #[test]
     fn only_a_checked_and_reversible_policy_can_be_applied() {
         let mut status = json!({"standardLogin":true,"revision":"abc","source":"192.168.10.2","canEnable":true,"targetMode":"yes","password":true,"managed":false});
-        assert!(target(&status).unwrap().0);
+        assert!(target(&status).is_none());
         status["password"] = json!(false);
         assert!(target(&status).is_none());
         status["targetMode"] = json!("prohibit-password");

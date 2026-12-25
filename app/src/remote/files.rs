@@ -15,7 +15,7 @@ pub(super) fn container(p: &Value) -> Result<&str> {
     Ok(id)
 }
 
-pub(super) fn redact(raw: &str) -> String {
+pub(crate) fn redact(raw: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         vec![
         (Regex::new(r"\x1B\[[0-?]*[ -/]*[@-~]").unwrap(),""),
@@ -141,15 +141,36 @@ async fn download(ssh: &Session, cmd: &str, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+fn log_request(p: &Value) -> Result<String> {
+    let tail = p["tail"].as_u64().unwrap_or(500);
+    ensure!((1..=10000).contains(&tail), "Nombre de lignes invalide.");
+    let window = match p.get("around") {
+        Some(v) => {
+            let t = v
+                .as_u64()
+                .filter(|t| *t >= 300 && *t <= 253402300000)
+                .context("Heure de l’incident incorrecte.")?;
+            format!(" --since {} --until {}", t - 300, t + 300)
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "{DOCKER} logs --tail {tail}{window} --timestamps {} 2>&1",
+        container(p)?
+    ))
+}
+#[test]
+fn time_box_is_numeric_and_bounded() {
+    let id = "a".repeat(64);
+    let request = log_request(&serde_json::json!({"id":id,"around":1000,"tail":10000})).unwrap();
+    assert!(request.contains("--since 700 --until 1300"));
+    assert!(log_request(&serde_json::json!({"id":id,"around":"10m"})).is_err());
+    assert!(log_request(&serde_json::json!({"id":id,"tail":10001})).is_err());
+}
 pub(super) async fn service(ssh: &Session, op: &str, p: &Value) -> Result<Value> {
     match op {
         "logs" => {
-            let tail = p["tail"].as_u64().unwrap_or(500);
-            ensure!((1..=10000).contains(&tail), "Nombre de lignes invalide.");
-            let cmd = format!(
-                "{DOCKER} logs --tail {tail} --timestamps {} 2>&1",
-                container(p)?
-            );
+            let cmd = log_request(p)?;
             let data = run(ssh, &cmd, vec![], 8 * MIB, 30).await?;
             Ok(Value::String(redact(&String::from_utf8_lossy(&data))))
         }

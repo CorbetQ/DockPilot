@@ -10,6 +10,21 @@ const TABS: [&str; 5] = [
 ];
 const SHORT_TABS: [&str; 5] = ["Aperçu", "Logs", "Terminal", "Fichiers", "Config"];
 
+fn log_time_utc(date: &str) -> Option<u64> {
+    let time = chrono::NaiveDateTime::parse_from_str(date.trim(), "%Y-%m-%d %H:%M")
+        .ok()?
+        .and_utc()
+        .timestamp();
+    (300..=253402300000).contains(&time).then_some(time as u64)
+}
+
+#[test]
+fn log_time_is_utc_and_rejects_bad_dates() {
+    assert_eq!(log_time_utc("1970-01-01 01:00"), Some(3600));
+    assert_eq!(log_time_utc("2026-02-29 12:00"), None);
+    assert_eq!(log_time_utc("1960-11-20 00:00"), None);
+}
+
 fn compact(ui: &Ui) -> bool {
     ui.ctx().content_rect().width() < 900.
 }
@@ -24,6 +39,9 @@ pub(super) struct Drawer {
     pub removing: bool,
     https: bool,
     logs: String,
+    pub log_time: u64,
+    log_wide: bool,
+    archive_at: String,
     search: String,
     path: String,
     entries: V,
@@ -33,7 +51,7 @@ pub(super) struct Drawer {
     destination: Option<PathBuf>,
     original: V,
     fields: [String; 7],
-    reveal: bool,
+    pub(super) reveal: bool,
 }
 const FIELDS: [(&str, &str); 7] = [
     ("image", "Image Docker"),
@@ -213,6 +231,10 @@ impl Pilot {
             self.call("terminalClose", json!({}));
         }
         d.tab = i;
+        if i == 1 {
+            d.log_time = 0;
+            d.log_wide = false;
+        }
         match i {
             1 => self.call("logs", json!({"id":d.id,"tail":500})),
             2 if !self.demo() && running(c) => {
@@ -288,9 +310,8 @@ impl Pilot {
             {
                 d.destination = Some(dst.clone());
             }
-            self.call(
-                "download",
-                json!({"id":d.id,"path":path,"destination":dst.display().to_string()}),
+            self.ask("Enregistrer le fichier original ?", &format!("Des données sensibles peuvent être présentes. Le masquage de l’aperçu ne s’applique pas à l’original. Destination\n{}",dst.display()),"Enregistrer","download",
+                json!({"id":d.id,"path":path,"destination":dst.display().to_string()}),true,
             )
         }
     }
@@ -371,6 +392,12 @@ impl Pilot {
             if btn(ui, "Télécharger le fichier") {
                 let path = d.file.clone();
                 self.file_download(d, &path)
+            }
+            if !d.preview.is_empty()
+                && !self.state.pending.contains_key("preview")
+                && btn(ui, "Exporter l’aperçu filtré")
+            {
+                self.export_filtered("apercu.txt", &d.preview);
             }
             self.feedback(ui, "preview");
             console(ui, &d.preview, false);
@@ -506,7 +533,7 @@ impl Pilot {
         if self.state.pending.contains_key(op) {
             ui.spinner();
         } else if let Some(e) = self.state.errors.get(op) {
-            ui.colored_label(RED, e);
+            ui.colored_label(Theme::new(ui.visuals().dark_mode).danger(), e);
         }
     }
     fn open_port(&mut self, port: u16, https: bool) {
@@ -646,34 +673,120 @@ impl Pilot {
             });
         }
     }
-    fn logs_ui(&mut self, ui: &mut Ui, d: &mut Drawer) {
-        let mut save = false;
-        let mobile = compact(ui);
-        ui.horizontal(|ui| {
-            let query = TextEdit::singleline(&mut d.search);
-            ui.add(if mobile {
-                query
-                    .hint_text("Rechercher")
-                    .margin(8)
-                    .desired_width((ui.available_width() - 176.).max(60.))
-            } else {
-                query
-                    .hint_text("Rechercher dans les journaux")
-                    .desired_width(300.)
-            });
-            if btn(ui, if d.follow { "Pause" } else { "Suivre" }) {
-                d.follow = !d.follow
-            }
-            save = btn(ui, "Télécharger");
-        });
-        if let Some(e) = self.state.errors.get("logs") {
-            ui.colored_label(RED, e);
-        }
-        ui.small(if mobile {
-            "500 dernières lignes · toutes les 2 s"
+    fn export_filtered(&mut self, filename: &str, text: &str) {
+        let Some(path) = self.save_location(filename) else {
+            return;
+        };
+        let result = (|| -> std::io::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(
+                path.parent().ok_or(std::io::ErrorKind::InvalidInput)?,
+            )?;
+            std::io::Write::write_all(&mut tmp, remote::redact(text).as_bytes())?;
+            tmp.as_file().sync_all()?;
+            #[cfg(target_os = "android")]
+            tmp.persist_noclobber(&path)?;
+            #[cfg(not(target_os = "android"))]
+            tmp.persist(&path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.notify("Écriture impossible.", true)
         } else {
-            "500 dernières lignes · actualisation toutes les 2 secondes"
+            self.notify(format!("Copie filtrée dans {}", path.display()), false)
+        }
+    }
+    fn logs_ui(&mut self, ui: &mut Ui, d: &mut Drawer) {
+        let pending = self.state.pending.contains_key("logs");
+        ui.add(
+            TextEdit::singleline(&mut d.search)
+                .hint_text("Rechercher dans les journaux")
+                .desired_width(f32::INFINITY),
+        );
+        let mut save = false;
+        ui.horizontal_wrapped(|ui| {
+            if btn(
+                ui,
+                if d.follow {
+                    "Pause"
+                } else {
+                    "Reprendre le direct"
+                },
+            ) {
+                d.follow = !d.follow;
+                if d.follow {
+                    d.log_wide = false;
+                    d.log_time = 0;
+                    d.logs.clear();
+                }
+                self.state.pending.remove("logs");
+                self.state.polls.remove("logs");
+            }
+            if !pending && btn(ui, "10 000 lignes") {
+                d.follow = false;
+                d.log_wide = true;
+                d.log_time = 0;
+                d.logs.clear();
+                self.call("logs", json!({"id":d.id,"tail":10000}));
+            }
+            save = btn(ui, "Exporter le filtre");
         });
+        ui.collapsing("Chercher autour d’une heure UTC", |ui| {
+            ui.label("Date et heure UTC · fenêtre de cinq minutes de chaque côté");
+            ui.add(
+                TextEdit::singleline(&mut d.archive_at)
+                    .hint_text("2026-12-25 13:45")
+                    .char_limit(16),
+            );
+            if !pending && btn(ui, "Lire cette période") {
+                if let Some(time) = log_time_utc(&d.archive_at) {
+                    d.follow = false;
+                    d.log_time = time;
+                    d.logs.clear();
+                    self.call("logs", json!({"id":d.id,"around":time,"tail":10000}));
+                } else {
+                    self.notify("Saisissez une date UTC au format AAAA-MM-JJ HH:MM.", true);
+                }
+            }
+        });
+        if pending {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Lecture · {} s / 30 s",
+                    self.state
+                        .polls
+                        .get("logs")
+                        .map(|v| v.elapsed().as_secs())
+                        .unwrap_or_default()
+                ));
+                if btn(ui, "Annuler") {
+                    self.state.pending.remove("logs");
+                    d.follow = false;
+                }
+            });
+        }
+        if let Some(e) = self.state.errors.get("logs") {
+            ui.colored_label(Theme::new(self.dark).danger(), e);
+        }
+        if d.log_time > 0 {
+            ui.label(format!(
+                "Incident du {} · ±5 min",
+                operations::clock(&json!(d.log_time))
+            ));
+        }
+        let cap = if d.log_wide || d.log_time > 0 {
+            10000
+        } else {
+            500
+        };
+        let n = d.logs.lines().count();
+        if !pending && d.logs.is_empty() {
+            ui.label("Aucune ligne disponible. Docker peut avoir supprimé cet historique.");
+        }
+        if n >= cap {
+            ui.small("Limite atteinte. Des lignes antérieures peuvent manquer.");
+        }
+        ui.small("Masquage partiel. Relisez le texte avant de le partager.");
         let filter = d.search.to_lowercase();
         let text = if filter.is_empty() {
             d.logs.clone()
@@ -684,24 +797,18 @@ impl Pilot {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        console(ui, &text, d.follow);
-        if save && let Some(path) = self.save_location("journaux.log") {
-            #[cfg(target_os = "android")]
-            let result = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
-            #[cfg(not(target_os = "android"))]
-            let result = std::fs::write(&path, text);
-            if result.is_err() {
-                self.notify("Écriture impossible.", true)
+        ui.small(format!(
+            "{} / {n} lignes · limite {cap}{}",
+            text.lines().count(),
+            if d.follow {
+                " · direct 2 s"
             } else {
-                #[cfg(target_os = "android")]
-                self.notify(format!("Journal enregistré dans {}", path.display()), false);
-                #[cfg(not(target_os = "android"))]
-                self.notify("Journal enregistré.", false)
+                " · pause"
             }
+        ));
+        console(ui, &text, d.follow);
+        if save {
+            self.export_filtered("journaux.log", &text)
         }
     }
     fn edit_config(&mut self, ui: &mut Ui, d: &mut Drawer) {

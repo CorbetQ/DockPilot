@@ -264,3 +264,12 @@ fn live_official_procedures() {
         }
     }
 }
+
+#[test]
+fn imported_sources_identify_exact_release_and_read_time() {
+    let result = collect(VAULT, "1.30.0", "1.35.0-alpine", |path, _| {
+        Ok(release(path, "Upgrade now.").to_string())
+    });
+    assert_eq!(result["requestedTag"], "1.35.0");
+    assert!(result["fetchedAt"].as_u64().unwrap() > 0);
+}

@@ -1,5 +1,8 @@
 //! Touch layout. The workspace shares the desktop session, request queue and dialogs.
-use super::dashboard::{bytes, clock, cpu, number, rate, running, status};
+use super::dashboard::{
+    FILTERS, ServiceHealth, available, bytes, clock, cpu, matches_state, number, rate, running,
+    service_health, status, telemetry,
+};
 use super::*;
 
 const TABS: [(Page, &str, &str); 5] = [
@@ -28,7 +31,7 @@ pub(super) fn action(ui: &mut Ui, title: &str, color: Option<Color32>) -> bool {
             .stroke(Stroke::NONE)
             .corner_radius(12);
     }
-    ui.add_sized([ui.available_width(), 46.], button)
+    ui.add_sized([ui.available_width(), 48.], button)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
 }
@@ -42,7 +45,7 @@ pub(super) fn card(ui: &mut Ui, t: Theme, show: impl FnOnce(&mut Ui)) {
 }
 
 fn segments(ui: &mut Ui, t: Theme, id: &str, items: &[&str], current: usize) -> usize {
-    let r = row(ui, 46.);
+    let r = row(ui, 48.);
     ui.painter()
         .rect(r, 13, t.panel_bg, (1., t.line), StrokeKind::Inside);
     let mut next = current;
@@ -50,6 +53,9 @@ fn segments(ui: &mut Ui, t: Theme, id: &str, items: &[&str], current: usize) -> 
     for (i, title) in items.iter().enumerate() {
         let area = box_at(r, 2. + i as f32 * width, 0., width, r.height());
         let res = hit(ui, area, (id, i));
+        res.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, true, i == current, *title)
+        });
         if res.clicked() {
             next = i
         }
@@ -91,12 +97,12 @@ fn meter(ui: &Ui, t: Theme, r: Rect, amount: Option<f64>, color: Color32) {
 }
 
 fn section(ui: &mut Ui, t: Theme, title: &str, link: &str) -> bool {
-    let r = row(ui, 44.);
+    let r = row(ui, 48.);
     label(ui, r.left_center(), title, 17., t.text, true);
     if link.is_empty() {
         return false;
     }
-    let target = box_at(r, r.width() - 106., 0., 106., 44.);
+    let target = box_at(r, r.width() - 106., 0., 106., 48.);
     right(
         ui,
         target.right_center() - vec2(21., 0.),
@@ -145,7 +151,7 @@ impl Pilot {
                 );
                 let page = self.state.page;
                 let mut view = child(ui, area, ("mobile", page as u8));
-                view.spacing_mut().interact_size.y = 44.;
+                view.spacing_mut().interact_size.y = 48.;
                 view.spacing_mut().item_spacing = vec2(8., 11.);
                 ScrollArea::vertical()
                     .id_salt(("page", page as u8, self.state.updates.open))
@@ -154,9 +160,10 @@ impl Pilot {
                     .show(&mut view, |ui| {
                         ui.set_width(width);
                         ui.add_space(13.);
-                        for op in ["inventory", "live"] {
+                        self.state.sampling_notice(ui, t);
+                        for op in ["inventory", "hostLive", "live"] {
                             if let Some(e) = self.state.errors.get(op) {
-                                ui.colored_label(if t.dark { rgb(0xff9aa9) } else { RED }, e);
+                                ui.colored_label(t.danger(), e);
                             }
                         }
                         if self.state.inv.is_null()
@@ -195,6 +202,14 @@ impl Pilot {
         for (i, (page, title, symbol)) in TABS.iter().copied().enumerate() {
             let item = box_at(foot, i as f32 * tab_width, 0., tab_width, foot.height());
             let res = hit(ui, item, ("tab", i));
+            res.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    true,
+                    self.state.page == page,
+                    title,
+                )
+            });
             if res.clicked() {
                 self.go(page)
             }
@@ -213,14 +228,14 @@ impl Pilot {
                 ui,
                 item.center() + vec2(0., 14.),
                 title,
-                if tab_width < 70. { 10.5 } else { 11.5 },
+                if tab_width < 70. { 11.5 } else { 12.5 },
                 c,
                 active,
             );
         }
         let mut start = head.left_center() + vec2(14., 0.);
         let home = self.state.page == Page::Home;
-        if home {
+        if home && head.width() >= 350. {
             Image::new(egui::include_image!("../../assets/logo.svg")).paint_at(
                 ui,
                 Rect::from_center_size(start + vec2(16., 0.), Vec2::splat(33.)),
@@ -232,7 +247,7 @@ impl Pilot {
         } else {
             PAGES.iter().find(|p| p.0 == self.state.page).unwrap().1
         };
-        let space = head.right() - start.x - 143.;
+        let space = head.right() - start.x - 153.;
         ellipsis(
             ui,
             start - vec2(0., 10.),
@@ -242,14 +257,8 @@ impl Pilot {
             t.text,
             true,
         );
-        let partial = ["inventory", "live"]
-            .iter()
-            .any(|op| self.state.errors.contains_key(op));
-        let (color, state) = if partial {
-            (
-                if t.dark { rgb(0xff9aa9) } else { RED },
-                "Données partielles".to_owned(),
-            )
+        let (color, state) = if let Some(issue) = self.state.sampling_warning() {
+            (t.danger(), issue)
         } else if self.state.live.is_null() {
             (t.muted, "Connexion…".into())
         } else {
@@ -280,9 +289,10 @@ impl Pilot {
         .into_iter()
         .enumerate()
         {
-            let center = head.right_center() - vec2(117. - i as f32 * 44., 0.);
-            let target = Rect::from_center_size(center, Vec2::splat(44.));
+            let center = head.right_center() - vec2(125. - i as f32 * 48., 0.);
+            let target = Rect::from_center_size(center, Vec2::splat(48.));
             let res = hit(ui, target, ("top", i)).on_hover_text(title);
+            res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
             let active = i == 2 && self.state.page == Page::Settings;
             if active || res.hovered() {
                 paint.rect_filled(target.shrink(4.), 11, t.soft);
@@ -351,7 +361,7 @@ impl Pilot {
         let open_settings = hit(ui, hero, "server-summary").clicked();
 
         let cs = arr(&inv["containers"]);
-        let active = cs.iter().filter(|v| running(v)).count();
+        let active = cs.iter().filter(|v| available(v)).count();
         let mem = ratio(&v["ram"], &v["ramTotal"]);
         let disk = ratio(&v["disk"], &v["diskTotal"]);
         let online = if cs.is_empty() {
@@ -389,7 +399,19 @@ impl Pilot {
                 "Box",
                 format!("{active} / {}", cs.len()),
                 online,
-                t.green,
+                if cs
+                    .iter()
+                    .any(|c| service_health(c) == ServiceHealth::Failed)
+                {
+                    t.danger()
+                } else if cs
+                    .iter()
+                    .all(|c| service_health(c) == ServiceHealth::Healthy)
+                {
+                    t.green
+                } else {
+                    t.primary
+                },
                 Page::Containers,
             ),
         ];
@@ -409,7 +431,11 @@ impl Pilot {
             label(ui, at(tile, 36., 22.), name, 12.5, t.body, true);
             ellipsis(ui, at(tile, 14., 51.), w - 26., &value, 23., t.text, true);
             meter(ui, t, box_at(tile, 14., 73., w - 28., 5.), amount, color);
-            if hit(ui, tile, ("metric", i)).clicked() {
+            let res = hit(ui, tile, ("metric", i));
+            res.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, true, format!("{name} · {value}"))
+            });
+            if res.clicked() {
                 target = Some(page)
             }
         }
@@ -421,7 +447,7 @@ impl Pilot {
             target = Some(Page::Containers)
         }
         let mut preview = cs.iter().collect::<Vec<_>>();
-        preview.sort_by_key(|v| !(v["health"] == "unhealthy" || v["state"] == "restarting"));
+        preview.sort_by_key(|v| service_health(v) != ServiceHealth::Failed);
         preview.truncate(5);
         let selected = compact_list(ui, t, &preview, "home");
         if let Some(c) = selected {
@@ -433,7 +459,7 @@ impl Pilot {
     }
 
     fn mobile_containers(&mut self, ui: &mut Ui, t: Theme) {
-        let mut search = row(ui, 46.);
+        let mut search = row(ui, 48.);
         let width = (search.width() * 0.43).min(160.);
         let button =
             Rect::from_min_max(search.right_top() - vec2(width, 0.), search.right_bottom());
@@ -455,10 +481,10 @@ impl Pilot {
             edit.request_focus();
             st.focus_search = false
         }
-        let filters = row(ui, 44.);
+        let filters = row(ui, 48.);
         let w = (filters.width() - 8.) / 2.;
-        let mut projects = child(ui, box_at(filters, 0., 0., w, 44.), "groups");
-        let mut states = child(ui, box_at(filters, w + 8., 0., w, 44.), "states");
+        let mut projects = child(ui, box_at(filters, 0., 0., w, 48.), "groups");
+        let mut states = child(ui, box_at(filters, w + 8., 0., w, 48.), "states");
         let title = if st.group.is_empty() {
             "Tous les projets"
         } else {
@@ -477,7 +503,7 @@ impl Pilot {
                     ui.selectable_value(&mut st.group, name.to_owned(), name);
                 }
             });
-        let titles = ["Tous les états", "En ligne", "À l’arrêt", "Défaillants"];
+        let titles = FILTERS;
         ComboBox::from_id_salt("state")
             .width(w)
             .truncate()
@@ -486,12 +512,8 @@ impl Pilot {
         let list = arr(&st.inv["containers"])
             .iter()
             .filter(|c| {
-                (match st.state {
-                    1 => running(c),
-                    2 => !running(c),
-                    3 => c["health"] == "unhealthy",
-                    _ => true,
-                }) && (st.group.is_empty() || c["project"] == st.group)
+                matches_state(c, st.state)
+                    && (st.group.is_empty() || c["project"] == st.group)
                     && ["name", "image", "project"]
                         .iter()
                         .any(|k| s(&c[k]).to_lowercase().contains(&q))
@@ -522,8 +544,15 @@ impl Pilot {
             t.card(ui, r);
             let id = s(&c["id"]);
             let w = r.width();
-            let title = box_at(r, 0., 0., w - 92., 88.);
+            let title = box_at(r, 0., 0., w - 100., 88.);
             let hover = hit(ui, title, ("service", id));
+            hover.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    true,
+                    format!("{} · {}", s(&c["name"]), status(c, t).0),
+                )
+            });
             if hover.clicked() {
                 open = Some((c.clone(), 0))
             }
@@ -531,7 +560,7 @@ impl Pilot {
             ellipsis(
                 ui,
                 at(r, 58., 20.),
-                w - 152.,
+                w - 162.,
                 s(&c["name"]),
                 14.,
                 t.text,
@@ -540,7 +569,7 @@ impl Pilot {
             ellipsis(
                 ui,
                 at(r, 58., 41.),
-                w - 152.,
+                w - 162.,
                 s(&c["image"]),
                 11.5,
                 t.muted,
@@ -558,8 +587,15 @@ impl Pilot {
             .into_iter()
             .enumerate()
             {
-                let area = box_at(r, w - 92. + 44. * i as f32, 8., 44., 44.);
+                let area = box_at(r, w - 100. + 48. * i as f32, 8., 48., 48.);
                 let res = hit(ui, area, ("quick", id, i)).on_hover_text(help);
+                res.widget_info(|| {
+                    WidgetInfo::labeled(
+                        WidgetType::Button,
+                        true,
+                        format!("{} · {}", help, s(&c["name"])),
+                    )
+                });
                 let color = if i == 0 {
                     t.primary
                 } else if online {
@@ -586,7 +622,7 @@ impl Pilot {
             ui.painter().circle_filled(at(r, 17., 68.), 3.5, color);
             label(ui, at(r, 27., 68.), name, 12., color, true);
             if online {
-                let middle = w * 0.39;
+                let middle = (w * 0.39).max(117.);
                 ellipsis(
                     ui,
                     at(r, middle, 68.),
@@ -754,47 +790,6 @@ fn area_line(ui: &Ui, points: &[Pos2], floor: f32, color: Color32) {
     ui.painter().add(Shape::line(points.to_vec(), (2., color)));
 }
 
-fn points(st: &Session, kind: usize) -> Vec<(i64, [Option<f64>; 2])> {
-    let source = short(&st.source);
-    let first = st
-        .series
-        .front()
-        .and_then(|v| v["time"].as_i64())
-        .unwrap_or(i64::MAX);
-    let end = st
-        .series
-        .back()
-        .or_else(|| arr(&st.past).last())
-        .and_then(|v| v["time"].as_i64())
-        .unwrap_or_default();
-    let cutoff = end.saturating_sub(i64::from(st.hours) * 3_600_000);
-    arr(&st.past)
-        .iter()
-        .filter(|s| s["time"].as_i64().is_some_and(|ts| ts < first))
-        .chain(&st.series)
-        .filter_map(|s| {
-            let ts = s["time"].as_i64()?;
-            if ts < cutoff {
-                return None;
-            }
-            let sample = if !source.is_empty() && s["containers"].is_object() {
-                &s["containers"][source]
-            } else {
-                s
-            };
-            let values = match kind {
-                0 => [
-                    sample["cpu"].as_f64(),
-                    ratio(&sample["ram"], &sample["ramTotal"]),
-                ],
-                1 => [sample["rx"].as_f64(), sample["tx"].as_f64()],
-                _ => [sample["read"].as_f64(), sample["write"].as_f64()],
-            };
-            Some((ts, values))
-        })
-        .collect()
-}
-
 impl Pilot {
     fn mobile_chart(&self, ui: &mut Ui, t: Theme, compact: bool) {
         let st = &self.state;
@@ -805,12 +800,12 @@ impl Pilot {
         }
         t.card(ui, board);
         let w = board.width();
-        let data = points(st, kind);
-        let first = data.first().map_or(0, |p| p.0);
-        let last = data.last().map_or(0, |p| p.0);
+        let data = st.chart_points(kind);
+        let first = data.first().map_or(0, |p| p.time);
+        let last = data.last().map_or(0, |p| p.time);
         let max = data
             .iter()
-            .flat_map(|(_, p)| p.iter().flatten())
+            .flat_map(|p| p.mean.iter().chain(&p.peak).flatten())
             .copied()
             .fold(0., f64::max);
         let top = if kind == 0 {
@@ -844,7 +839,7 @@ impl Pilot {
                     / last.saturating_sub(first).max(1) as f32
         };
         let map_y = |v: f64| plot.bottom() - plot.height() * (v / top).clamp(0., 1.) as f32;
-        let usable = last > first && data.iter().any(|(_, v)| v.iter().any(Option::is_some));
+        let usable = last > first && data.iter().any(|p| p.mean.iter().any(Option::is_some));
         // A tap pins the reading. Use click-only sensing so vertical swipes
         // starting on the graph still scroll the entire page.
         let key = ui.id().with(("sample", kind, st.hours, &st.source));
@@ -859,11 +854,11 @@ impl Pilot {
             let nearest = data
                 .iter()
                 .min_by(|a, b| {
-                    (map_x(a.0) - p.x)
+                    (map_x(a.time) - p.x)
                         .abs()
-                        .total_cmp(&(map_x(b.0) - p.x).abs())
+                        .total_cmp(&(map_x(b.time) - p.x).abs())
                 })
-                .map(|point| point.0);
+                .map(|point| point.time);
             pinned = if nearest == pinned || p.y < plot.top() - 12. || p.y > plot.bottom() {
                 None
             } else {
@@ -877,11 +872,22 @@ impl Pilot {
                 }
             });
         }
-        let selected = data.iter().find(|p| Some(p.0) == pinned);
+        let selected = data.iter().find(|p| Some(p.time) == pinned);
+        if let Some(caption) = telemetry::graph_caption(&data, kind, pinned) {
+            ellipsis(
+                ui,
+                at(board, 15., 39.),
+                w - 30.,
+                &caption,
+                11.,
+                t.muted,
+                false,
+            );
+        }
         let current = selected.or_else(|| data.last());
         for i in 0..2 {
             let text = current
-                .and_then(|v| v.1[i])
+                .and_then(|p| p.mean[i])
                 .map(fmt)
                 .unwrap_or_else(|| "—".to_owned());
             let left = 16. + i as f32 * (w / 2. - 5.);
@@ -936,20 +942,31 @@ impl Pilot {
         for (i, color) in colors.into_iter().enumerate() {
             let mut curve = Vec::new();
             let mut previous = first;
-            for &(ts, values) in &data {
+            for point in &data {
+                let ts = point.time;
+                let values = point.mean;
                 if values[i].is_none() || ts.saturating_sub(previous) > gap {
                     area_line(ui, &curve, plot.bottom(), color);
                     curve.clear()
                 }
                 if let Some(v) = values[i] {
-                    curve.push(pos2(map_x(ts), map_y(v)))
+                    let pos = pos2(map_x(ts), map_y(v));
+                    curve.push(pos);
+                    if let Some(peak) = point.peak[i].filter(|n| *n > v) {
+                        let high = pos2(pos.x, map_y(peak));
+                        ui.painter()
+                            .line_segment([pos, high], (1., color.gamma_multiply(0.55)));
+                        ui.painter().circle_filled(high, 1.8, color);
+                    }
                 }
                 previous = ts;
             }
             area_line(ui, &curve, plot.bottom(), color)
         }
         let bottom = board.bottom() - 16.;
-        if let Some(&(stamp, values)) = selected {
+        if let Some(selected) = selected {
+            let stamp = selected.time;
+            let values = selected.mean;
             let x = map_x(stamp);
             ui.painter()
                 .line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], (1., t.muted));
@@ -1093,9 +1110,10 @@ impl Pilot {
             },
         ];
         card(ui, t, |ui| {
-            heading(ui, "En direct");
+            heading(ui, "Derniers relevés");
+            ui.label(self.state.coverage_label());
             for pair in fields.chunks(2) {
-                let line = row(ui, 46.);
+                let line = row(ui, 48.);
                 for (j, (key, text)) in pair.iter().enumerate() {
                     let x = j as f32 * (line.width() / 2. + 6.);
                     label(ui, at(line, x, 10.), key, 12., t.muted, false);
@@ -1120,9 +1138,10 @@ impl Pilot {
     }
 
     fn mobile_storage(&mut self, ui: &mut Ui, t: Theme) {
+        telemetry::volume_cards(ui, t, &self.state.live);
         let st = &mut self.state;
         if let Some(error) = st.errors.get("storage") {
-            ui.colored_label(if t.dark { rgb(0xff9aa9) } else { RED }, error);
+            ui.colored_label(t.danger(), error);
             if action(ui, "Réessayer", None) {
                 st.polls.remove("storage");
             }
@@ -1346,21 +1365,24 @@ impl Pilot {
             );
         });
         self.ssh_root_settings(ui, t);
+        self.operations_ui(ui, t);
         #[cfg(target_os = "android")]
         if !self.demo() {
             self.notification_settings(ui, t);
         }
         card(ui, t, |ui| {
             heading(ui, "Suivi continu");
-            ui.label("Une mesure par minute pendant 7 jours, puis une moyenne par heure jusqu’à 30 jours. La collecte continue lorsque l’application est fermée.");
+            ui.label("Une mesure par minute pendant 7 jours, puis moyennes, pics et couverture par heure jusqu’à 30 jours. La collecte continue lorsque l’application est fermée.");
             let data = &self.state.collector;
             if let Some(error) = self.state.errors.get("collector") {
-                ui.colored_label(if t.dark { rgb(0xff9aa9) } else { RED }, error);
+                ui.colored_label(t.danger(), error);
             }
             if !data.is_null() {
                 ui.colored_label(
-                    if data["active"] == true {
+                    if data["active"] == true && data["fresh"] == true {
                         t.green
+                    } else if data["active"] == true {
+                        t.danger()
                     } else {
                         t.muted
                     },

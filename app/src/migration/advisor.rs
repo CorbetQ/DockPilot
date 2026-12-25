@@ -7,13 +7,35 @@ use std::collections::BTreeMap;
 pub(super) const MAX_BYTES: usize = 32 * 1024;
 pub(super) const MAX_LINES: usize = 512;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Evidence {
+    // Guidance only. None of these can replace an on-host check.
+    Reference,
+    Local,
+    Ambiguous,
+    Recheck,
+}
+
 #[derive(Debug)]
 pub(super) struct Step {
+    pub(super) evidence: Evidence,
     pub(super) title: &'static str,
     pub(super) detail: &'static str,
     /// One-based references into the original notes, never their contents.
     pub(super) lines: Vec<usize>,
     pub(super) after: bool,
+}
+
+impl Step {
+    pub(super) fn recheck() -> Self {
+        Self {
+            title: "J’ai vérifié le guide complet pour cette version",
+            detail: "Comparez les consignes à la version installée et à la cible exacte. Confirmez les prérequis sur le serveur et l’ordre des opérations. En cas de doute, revenez en arrière ou ajoutez vos notes.",
+            lines: Vec::new(),
+            after: false,
+            evidence: Evidence::Recheck,
+        }
+    }
 }
 
 // The order is for reviewing prerequisites, not for executing pasted instructions.
@@ -161,7 +183,15 @@ pub(super) fn analyse(
         .into_iter()
         .map(|(topic, lines)| {
             let (title, detail) = topic.guidance(immich_v4, target);
+            let evidence = if matches!(topic, Review | Manual) {
+                Evidence::Ambiguous
+            } else if lines.is_empty() {
+                Evidence::Local
+            } else {
+                Evidence::Reference
+            };
             Step {
+                evidence,
                 title,
                 detail,
                 lines,

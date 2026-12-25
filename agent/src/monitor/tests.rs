@@ -309,3 +309,60 @@ fn docker_integration() -> Result<()> {
     assert!(history.as_array().unwrap().last().unwrap()["cpu"].is_number());
     Ok(())
 }
+
+#[test]
+fn aggregate_keeps_peak_and_coverage_across_retention() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite");
+    history::record(&path, &raw(0))?;
+    let db = Connection::open(&path)?;
+    // Minute 5 is completely missing. Minute 10 was received without CPU.
+    for i in 0..60 {
+        if i != 5 {
+            db.execute(
+                "INSERT OR REPLACE INTO samples(id,ts,cpu,ram,ramTotal) VALUES('',?1,?2,?3,100)",
+                rusqlite::params![
+                    EPOCH + 60 * i,
+                    match i {
+                        10 => None,
+                        20 => Some(100),
+                        _ => Some(10),
+                    },
+                    i
+                ],
+            )?;
+        }
+    }
+    for hours in [1., 168., 720.] {
+        let rows = history::read(&path, hours, "", EPOCH + 3600)?;
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["statistics"]["peak"]["cpu"] == 100.)
+        );
+    }
+    let before = history::read(&path, 720., "", EPOCH + 3600)?;
+    let first = &before[0];
+    assert_eq!(first["expectedSamples"], 60);
+    assert_eq!(first["statistics"]["valid"]["cpu"], 58);
+    assert_eq!(first["statistics"]["count"], 59);
+    assert_eq!(first["statistics"]["peak"]["ramPercent"], 59.);
+    assert_eq!(first["cpu"], (57. * 10. + 100.) / 58.);
+    history::record(&path, &raw(8 * 1440))?;
+    assert_eq!(history::read(&path, 720., "", EPOCH + 8 * DAY)?[0], *first);
+    db.execute("DROP TABLE sample_rollups", [])?;
+    let legacy = history::read(&path, 720., "", EPOCH + 8 * DAY)?;
+    assert!(legacy[0]["statistics"].is_null());
+    assert_eq!(legacy[0]["cpu"], first["cpu"]);
+    Ok(())
+}
+
+#[test]
+fn docker_rates_follow_per_container_capture_time() {
+    let mut next = raw(1);
+    next[ID]["delayMs"] = json!(12000);
+    let sample = measure(&next, &raw(0), 180.);
+    assert_eq!(sample[ID]["rx"], 2.5);
+    assert_eq!(sample[""]["rx"], 10.);
+}

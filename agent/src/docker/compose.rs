@@ -1,6 +1,7 @@
 mod archive;
 mod migration;
 pub(super) mod safety;
+mod verify;
 
 use super::*;
 use fs2::FileExt;
@@ -305,7 +306,7 @@ impl Project {
         execute(self.command(name).args(args), 420).context(message)
     }
 
-    fn validate(&self, name: &str, contents: &[String]) -> Result<()> {
+    fn staged(&self, contents: &[String]) -> Result<(tempfile::TempDir, Self)> {
         check_texts(contents, self.files.len())?;
         check_yaml(contents)?;
         let tmp = tempfile::Builder::new().prefix("dockpilot-").tempdir()?;
@@ -321,13 +322,14 @@ impl Project {
         } else {
             tmp.path().to_owned()
         };
-        Self {
-            files,
-            cwd,
-            contents: vec![],
-        }
-        .run(name, &["config", "--quiet"])?;
-        Ok(())
+        Ok((
+            tmp,
+            Self {
+                files,
+                cwd,
+                contents: vec![],
+            },
+        ))
     }
 }
 
@@ -366,6 +368,9 @@ fn remove_unused_volume(name: &str, alias: &str, volume: &Value) -> Result<()> {
 }
 
 pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
+    if op == "recovery" {
+        return archive::recovery::handle(root, p);
+    }
     let req: Request =
         serde_json::from_value(p.clone()).context("Paramètres Compose incomplets.")?;
     let name = &req.name;
@@ -415,7 +420,8 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
         "Chemins Compose trop longs."
     );
     if action == "validate" {
-        project.validate(name, &req.contents)?;
+        let (_temporary, staged) = project.staged(&req.contents)?;
+        staged.run(name, &["config", "--quiet"])?;
         return Ok(json!("Configuration Compose valide."));
     }
     for path in [root, &root.join("state"), &state] {
@@ -473,15 +479,17 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
     } else {
         req.contents.clone()
     };
-    project.validate(name, &desired)?;
+    let (_temporary, staged) = project.staged(&desired)?;
+    let mut plan = verify::Plan::prepare(&staged, name, action == "update")?;
     if !new && project.contents != desired {
         save_json(
             &backup,
             &json!({"files":req.files,"contents":project.contents}),
         )?;
     }
-    let apply = |mut guard: Option<&mut safety::Suspension<'_>>| -> Result<()> {
+    let mut apply = |mut guard: Option<&mut safety::Suspension<'_>>| -> Result<()> {
         let mut changed = vec![];
+        let mut launched = false;
         let result = (|| -> Result<()> {
             for (i, f) in project.files.iter().enumerate() {
                 let original = project.contents.get(i).map(String::as_str);
@@ -491,13 +499,20 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
                 }
             }
             save_json(&manifest, &descriptor)?;
+            plan.recheck(&project, name, action == "update")?;
+            let mut up = vec!["up", "-d"];
             if action == "update" {
-                project.run(name, &["pull", "--ignore-buildable"])?;
+                up.extend(["--pull", "never"]);
                 guard.as_mut().context("Sauvegarde manquante.")?.handoff();
             }
-            project.run(name, &["up", "-d"])?;
-            Ok(())
+            launched = true;
+            project.run(name, &up)?;
+            plan.wait(&project, name)
         })();
+        // Preserve the deployed files once a new writer may have run.
+        if launched {
+            return result.map_err(|e|anyhow!("{e} Vérifiez les données avant toute reprise. Aucun retour automatique après lancement."));
+        }
         if result.is_err() && !new && !changed.is_empty() {
             for i in changed {
                 write_file(&project.files[i], &project.contents[i], Some(&desired[i])).context(
@@ -523,14 +538,14 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
             );
             apply(Some(guard))?;
             Ok(json!(format!(
-                "Images actualisées et projet déployé. Sauvegarde dans {}.",
+                "Images actualisées et services vérifiés. Sauvegarde dans {}.",
                 saved.display()
             )))
         });
     }
     apply(None)?;
     Ok(json!(match action {
-        "restore" => "Sauvegarde restaurée et déployée.",
-        _ => "Projet déployé.",
+        "restore" => "Configuration restaurée et services vérifiés.",
+        _ => "Projet déployé et services vérifiés.",
     }))
 }

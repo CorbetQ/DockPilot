@@ -277,14 +277,33 @@ fn notification<'a>(
     title: &str,
     body: &str,
     ongoing: bool,
+    notice: i32,
 ) -> Result<JObject<'a>> {
-    let launch = intent(env, app, "android.app.NativeActivity")?;
+    let detail = notice >= 10000;
+    let launch = intent(
+        env,
+        app,
+        if detail {
+            "com.corbetq.dockpilot.LocalActivity"
+        } else {
+            "android.app.NativeActivity"
+        },
+    )?;
+    if detail {
+        let key = env.new_string("notice")?;
+        env.call_method(
+            &launch,
+            jni_str!("putExtra"),
+            jni_sig!("(Ljava/lang/String;I)Landroid/content/Intent;"),
+            &[JValue::Object(&key), JValue::Int(notice)],
+        )?;
+    }
     // NEW_TASK | CLEAR_TOP | SINGLE_TOP reuses the active NativeActivity.
     env.call_method(
         &launch,
         jni_str!("setFlags"),
         jni_sig!("(I)Landroid/content/Intent;"),
-        &[JValue::Int(0x34000000)],
+        &[JValue::Int(if detail { 0x10000000 } else { 0x34000000 })],
     )?;
     let tap = env
         .call_static_method(
@@ -295,7 +314,7 @@ fn notification<'a>(
             ),
             &[
                 JValue::Object(&app.context),
-                JValue::Int(0),
+                JValue::Int(notice),
                 JValue::Object(&launch),
                 JValue::Int(0x04000000),
             ], // FLAG_IMMUTABLE
@@ -374,7 +393,7 @@ pub fn notify(id: i32, title: &str, body: &str) -> bool {
         if id == MONITOR_ID || !enabled(env, app)? {
             return Ok(false);
         }
-        let alert = notification(env, app, title, body, false)?;
+        let alert = notification(env, app, title, body, false, id)?;
         env.call_method(
             &app.manager,
             jni_str!("notify"),
@@ -449,6 +468,7 @@ fn promote(env: &mut Env<'_>, service: &JObject<'_>, app: &Platform) -> Result<(
         "Surveillance active",
         "Ouvrez DockPilot pour gérer les alertes.",
         true,
+        MONITOR_ID,
     )?;
     // The two-argument overload uses the manifest's specialUse type on API 34+.
     env.call_method(

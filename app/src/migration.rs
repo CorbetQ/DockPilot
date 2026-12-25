@@ -279,6 +279,20 @@ impl Migration {
                         checked: false,
                     })
                     .collect();
+                    if self.procedure.correspondence(s(&v["target"])).is_err()
+                        || self
+                            .checks
+                            .iter()
+                            .any(|c| c.step.evidence == advisor::Evidence::Ambiguous)
+                    {
+                        self.checks.insert(
+                            0,
+                            Check {
+                                step: advisor::Step::recheck(),
+                                checked: false,
+                            },
+                        );
+                    }
                     self.preview = v;
                     self.phase = Phase::Review;
                 }

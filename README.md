@@ -1,4 +1,6 @@
-# DockPilot 2.6 pour Windows et Android ARM64
+# DockPilot 2.7.0-dev.1 pour Windows et Android ARM64
+
+Cette version de développement intègre les corrections de l’audit de la v2.6.0. Les liens de téléchargement pointent vers les versions publiées.
 
 DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Démo** sur Android ou **Explorer la démo** sur PC permet de découvrir les commandes sans serveur.
 
@@ -71,7 +73,9 @@ Dans la démo, les modifications restent en mémoire et disparaissent en quittan
 
 | Fonction | Prérequis |
 | --- | --- |
-| Connexion | Linux x86_64 ou ARM64, SSH accessible depuis l’appareil sur le réseau local ou via un VPN, compte autorisé à gérer Docker |
+| Connexion | Linux x86_64 ou ARM64, SSH accessible depuis l’appareil sur le réseau local ou via un VPN |
+| Lecture | Compte SSH dédié, clé et [commande d’observation installée par l’administrateur](docs/lecture-seule.md) |
+| Administration | Compte autorisé à gérer Docker directement ou après élévation |
 | Auxiliaire temporaire | Dossier personnel du compte SSH accessible en écriture et autorisant l’exécution, shell compatible et outils usuels dont `uname`, `mktemp`, `cat`, `wc` et `chmod` |
 | Conteneurs | Client Docker et Docker Engine local accessible sur `/var/run/docker.sock` |
 | Projets | Module Docker Compose v2 et permissions sur les fichiers concernés et sur `/opt/dockpilot` |
@@ -79,7 +83,7 @@ Dans la démo, les modifications restent en mémoire et disparaissent en quittan
 | Sauvegardes automatiques | GNU tar avec ACL, attributs étendus et prise en charge SELinux, droits de lecture des données et accès en écriture à `/opt/dockpilot` |
 | Suivi continu facultatif | Accès root, systemd et espace libre pour la base SQLite locale |
 
-Pour contrôler les principaux prérequis, utilisez une console de confiance du serveur avec le compte prévu.
+Pour contrôler les principaux prérequis, utilisez une console de confiance du serveur avec le compte d’administration.
 
 ```sh
 uname -m
@@ -89,11 +93,19 @@ docker compose version
 
 Docker reste sur le serveur. Seul le port SSH est nécessaire à l’administration. Une interface web de service doit aussi être accessible depuis le navigateur de l’appareil. Gardez le socket Docker privé. Un accès à ce socket permet de prendre un contrôle très étendu sur le serveur.
 
+### Choisir le mode de lecture ou un profil d’administration
+
+Sur un appareil neuf, **Lecture** propose le compte dédié `dockpilot-view`. Suivez [le guide du mode lecture](docs/lecture-seule.md) pour préparer ce compte limité sur le serveur. Il permet de surveiller l’inventaire, les mesures, le stockage, l’historique, les incidents et les mises à jour. L’accès aux fichiers, au terminal et aux opérations d’administration exige de changer de compte. Ne donnez pas l’accès au socket Docker au compte d’observation.
+
+Pour administrer immédiatement un serveur existant, choisissez **Direct** ou **Standard puis root**. Après 15 minutes sans interaction, l’autorisation d’administration expire et vous devez vous reconnecter. Les actualisations automatiques ne prolongent pas le délai. Une intervention déjà engagée peut se terminer avant la fermeture du transport.
+
+Ouvrez **Profils** sur téléphone ou **Profils SSH** sur PC pour nommer ou sélectionner un serveur. Le nom, l’adresse, le port, l’utilisateur et le mode de connexion sont retenus après authentification. Vérifiez la cible dans les confirmations, notamment pour des services de même nom sur deux serveurs. Retirer un profil de cette liste conserve séparément la confiance SSH et l’éventuel coffre Android.
+
 ### Utiliser un compte standard puis passer root
 
 Pour modifier la connexion en cours, ouvrez **Paramètres → Connexion SSH → Changer de compte SSH**. La session en cours se ferme après confirmation.
 
-Sur l’écran de connexion, choisissez **Standard puis root**. Saisissez l’IP, l’identifiant du compte standard et son mot de passe ou sa clé SSH. Le compte cible est toujours `root`. Sur Android, le champ **Mot de passe root** apparaît directement dans le formulaire. Sur PC, saisissez-le dans la fenêtre suivante. Pour remplacer `su` par `sudo`, appuyez sur **Root via su**. DockPilot mémorise le dernier mode utilisé avec le profil.
+Sur l’écran de connexion, choisissez **Standard puis root** ou **Compte + root** sur un petit écran. Saisissez l’IP, l’identifiant du compte standard et son mot de passe ou sa clé SSH. Le compte cible est toujours `root`. Sur Android, le champ **Mot de passe root** apparaît directement dans le formulaire. Sur PC, saisissez-le dans la fenêtre suivante. Pour remplacer `su` par `sudo`, appuyez sur **Root via su**. DockPilot mémorise le dernier mode utilisé avec le profil.
 
 | Choix | Identifiant et secret |
 | --- | --- |
@@ -120,15 +132,17 @@ La connexion standard suivie de `su` ou `sudo` suffit pour gérer Docker. Autori
 
 1. Connectez-vous en mode **Standard puis root**. Conservez un accès de secours au serveur.
 2. Allez dans **Paramètres → Accès SSH de root → Vérifier l’accès root**. Vérifiez l’adresse source vue par le serveur et les méthodes permises.
-3. Si l’option est disponible, choisissez **Autoriser la connexion root** ou **Autoriser root par clé SSH**, saisissez `root` et confirmez. Testez la connexion dans une autre session avant de fermer la première.
+3. Si l’option est disponible, choisissez **Autoriser root par clé SSH**, saisissez `root` et confirmez. Une clé autorisée doit déjà exister. Une politique qui autorise la clé seule est conservée. Testez la connexion dans une autre session avant de fermer la première.
 4. Pour annuler, reconnectez-vous avec le compte standard, puis choisissez **Rétablir la règle précédente** dans le même panneau.
 
-DockPilot requiert OpenSSH géré par systemd, une configuration standard incluant `/etc/ssh/sshd_config.d/*.conf` et une adresse cliente identifiable. Seul le fichier `99-dockpilot-root.conf` géré par DockPilot est ajouté ou retiré. La règle vise root et l’IP de la session (/32 ou /128). Le mot de passe doit déjà être permis par la politique SSH et valide pour root. DockPilot ne crée aucune clé et ne déverrouille aucun compte. Il vérifie la configuration avec `sshd -t` et `sshd -T`, recharge le service et tente de restaurer la configuration précédente en cas d’erreur. Les configurations ambiguës ou personnalisées peuvent nécessiter une intervention manuelle.
+**Exception par mot de passe** est une action distincte. Si le mot de passe est déjà permis et valide pour root, vous pouvez demander 15 minutes en saisissant `root 15 min`. Le serveur planifie le retrait avec systemd avant d’autoriser l’exception. La permission est placée dans un fichier temporaire sur `/run` en mémoire. L’opération est refusée lorsque ces garanties sont indisponibles. L’échéance s’applique sans téléphone connecté, sous réserve du fonctionnement de systemd et du rechargement réussi d’OpenSSH. Les sessions déjà ouvertes continuent. Retirez la règle résiduelle dans DockPilot après le test. Les anciennes règles permanentes nécessitent également un retrait explicite.
+
+DockPilot requiert OpenSSH géré par systemd, une configuration standard incluant `/etc/ssh/sshd_config.d/*.conf` et une adresse cliente identifiable. Le fichier `99-dockpilot-root.conf` géré par DockPilot vise root et l’IP de la session (/32 ou /128). DockPilot ne crée aucune clé et ne déverrouille aucun compte. Il vérifie la configuration avec `sshd -t` et `sshd -T`, recharge le service et tente de restaurer la configuration précédente en cas d’erreur. Les configurations ambiguës ou personnalisées peuvent nécessiter une intervention manuelle.
 
 ### Vérifier l’identité du serveur
 
-1. Entrez son adresse IPv4 ou IPv6, le port SSH (généralement `22`) et l’identifiant autorisé, par défaut `root`.
-2. Choisissez **Clé SSH** ou **Mot de passe**. Sous Windows, sélectionnez le fichier de clé privée. Sous Android, seul le bouton **Coller la clé privée SSH** importe la clé en mémoire temporaire. **Videz le presse-papiers après le collage** et évitez les presse-papiers partagés ou synchronisés. Si la clé est chiffrée, indiquez sa phrase secrète. Conservez les restrictions SSH du serveur.
+1. Entrez son adresse IPv4 ou IPv6, le port SSH (généralement `22`) et l’identifiant autorisé pour le mode choisi.
+2. Choisissez **Clé SSH** ou **Mot de passe**. Sous Windows, sélectionnez le fichier de clé privée. Sous Android, utilisez **Importer la clé SSH** pour sélectionner directement le document avec le système. Si vous choisissez le collage, videz le presse-papiers après utilisation et évitez les claviers synchronisés. Si la clé est chiffrée, indiquez sa phrase secrète. Conservez les restrictions SSH du serveur.
 3. Sélectionnez **Se connecter**. Au premier accès, comparez l’empreinte SHA‑256 affichée avec celle lue sur la console du serveur ou communiquée par son administrateur via un canal indépendant. Pour une clé d’hôte Ed25519, utilisez la commande ci-dessous. Adaptez le nom du fichier à l’algorithme présenté.
 
 ```sh
@@ -137,7 +151,7 @@ ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub
 
 Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Sauf activation explicite de la connexion biométrique sur Android, les secrets ne sont conservés que pour la session.
 
-À la connexion, DockPilot détecte l’architecture du serveur et transfère `agents/dockpilot-agent-x86_64` ou `agents/dockpilot-agent-aarch64` par SSH dans un répertoire privé `$HOME/.dockpilot-*` ou `/root/.dockpilot-*` après élévation. Il y lance l’auxiliaire pour chaque demande. Le nettoyage est prévu à la fermeture de la session ou lorsque le serveur SSH détecte la coupure. Le suivi continu dispose de sa propre installation facultative.
+En mode d’administration, DockPilot détecte l’architecture du serveur et transfère `agents/dockpilot-agent-x86_64` ou `agents/dockpilot-agent-aarch64` par SSH dans un répertoire privé `$HOME/.dockpilot-*` ou `/root/.dockpilot-*` après élévation. Il y lance l’auxiliaire pour chaque demande. Le nettoyage est prévu à la fermeture de la session ou lorsque le serveur SSH détecte la coupure. Le suivi continu dispose de sa propre installation facultative.
 
 ## Utilisation quotidienne
 
@@ -149,6 +163,8 @@ Cliquez sur **Faire confiance** uniquement en cas de correspondance exacte. Sauf
 
 Sous Android, les téléchargements et exports vont dans `Android/data/com.corbetq.dockpilot/files/Download`, dossier propre à l’application. Certains gestionnaires de fichiers limitent l’accès à `Android/data`. Si le stockage externe est indisponible, DockPilot utilise son stockage interne.
 
+Sous Android, importez la clé SSH depuis le sélecteur système. Dans **Journaux**, mettez le flux en pause, demandez les 10 000 dernières lignes ou recherchez autour d’une heure UTC à cinq minutes près. Les lignes déjà supprimées par Docker sont irrécupérables. Le filtre s’applique aux données reçues. L’annulation ignore une réponse tardive, la lecture distante peut encore se terminer. Les aperçus et les journaux proposent un export filtré. L’original requiert une confirmation avec destination. **Téléchargements locaux** dans les paramètres Android permet une suppression individuelle par nom exact.
+
 Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez les exports, les fichiers téléchargés et les configurations YAML. Le téléchargement conserve les octets du fichier original.
 
 ### Vérifier et déployer une mise à jour Docker
@@ -156,7 +172,9 @@ Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez
 1. Ouvrez **Conteneurs** (onglet **Services** sur téléphone), puis **Mises à jour**. **Tout vérifier** actualise la liste. Une vérification individuelle est aussi disponible dans la fiche d’un conteneur.
 2. DockPilot interroge le registre de chaque image avec `docker manifest inspect --verbose` depuis le serveur et compare l’image de la plateforme courante au **même tag**. Si la commande échoue, il essaie aussi `docker buildx imagetools inspect --raw` lorsque Buildx est installé. Dans un lot, les copies d’une même image partagent la recherche pour une plateforme donnée. Chaque déploiement vérifie de nouveau le registre. Une vérification seule ne télécharge pas les couches et ne modifie aucun tag local. Pour un registre privé, vérifiez l’authentification Docker du compte effectif, donc celle de root après élévation.
 3. Vérifiez le nom du conteneur, le dépôt et les deux empreintes. Vérifiez l’espace disponible pour la sauvegarde et les éventuelles données externes, puis choisissez **Mettre à jour** et confirmez avec **Déployer**. Gardez la session ouverte. DockPilot vérifie à nouveau la cible, télécharge l’image puis remplace le conteneur sélectionné avec ses montages, ses réseaux et sa configuration. Le tag local téléchargé pourra être utilisé pour de futures créations de conteneurs.
-4. Si le service fonctionnait, DockPilot vérifie sa stabilité et attend son éventuel contrôle de santé Docker pendant au maximum 75 secondes. En cas d’échec, il tente de restaurer le conteneur précédent. Un conteneur initialement arrêté reste arrêté, sans test de démarrage. Contrôlez les journaux et le bon fonctionnement de l’application.
+4. Si le service fonctionnait, DockPilot vérifie sa stabilité et attend son éventuel contrôle de santé Docker pendant au maximum 75 secondes. Un conteneur initialement arrêté reste arrêté, sans test de démarrage. Contrôlez les journaux et ouvrez l’application depuis son adresse habituelle.
+
+**Si la mise à jour individuelle échoue**, une erreur avant le lancement du candidat permet de tenter la reprise du conteneur initial. Dès la première demande de démarrage, le candidat a pu modifier la base. DockPilot ne réactive alors plus automatiquement l’ancienne image. Il demande l’arrêt du candidat, désactive les redémarrages et indique si les deux arrêts sont confirmés. Gardez les deux conteneurs et leurs journaux jusqu’au [contrôle de reprise](docs/restauration.md). Si la suspension est incomplète, vérifiez immédiatement les états sur le serveur.
 
 **Pour cibler un projet**, ouvrez le projet Compose puis choisissez **Vérifier les images** après avoir déployé ou annulé les modifications en cours. Cette vérification porte sur les conteneurs existants du projet. Dans **Mises à jour**, recherchez un service, un projet ou une image, filtrez les résultats, arrêtez la vérification après le lot en cours ou utilisez **Réessayer les erreurs**.
 
@@ -165,6 +183,8 @@ Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez
 Une nouvelle image pour `app:2` est détectée si le tag `2` a changé. Pour passer à `app:3` dans un projet Compose, utilisez **Changer de version** ou modifiez le YAML. Les images épinglées par digest, les images locales sans provenance vérifiable et certains services liés ou orchestrés nécessitent une intervention dans le projet d’origine.
 
 Pour un conteneur autonome, l’ancien est conservé à l’arrêt avec un suffixe `-backup-…` et le redémarrage automatique désactivé. Pour Compose, le remplacement cible uniquement le conteneur choisi, sans réappliquer le YAML. L’ancien est supprimé après succès pour éviter un doublon dans le projet. Les volumes sont réutilisés. **Le retour arrière du conteneur ne défait pas les écritures ni les migrations dans les volumes.** Les fichiers écrits hors des montages ne sont pas copiés dans la nouvelle instance.
+
+**Déploiement d’un projet Compose.** Pour **Tout actualiser et déployer**, DockPilot prépare les images téléchargeables avant l’arrêt et contrôle leur identité avant et après le lancement. **Déployer**, **Restaurer** et **Tout actualiser et déployer** contrôlent ensuite les répliques, les redémarrages et l’état de santé déclaré. Le contrôle final dure jusqu’à 120 secondes et requiert cinq secondes de stabilité. Une tâche ponctuelle doit être identifiée par la condition Compose `service_completed_successfully` d’un service dépendant ou par le label `io.dockpilot.job=true`. Elle doit terminer avec le code zéro. Un service ordinaire qui se termine avec ce même code est signalé en échec. Sans sonde, la seule stabilité du processus ne garantit pas la disponibilité de l’application.
 
 ### Migrer un service Compose vers une version précise
 
@@ -190,7 +210,7 @@ L’IA classe localement les extraits en français et en anglais, par similarit�
 | **Tout actualiser et déployer** | Configuration et données du projet avant les changements sous `/opt/dockpilot/state/<projet>/update-…/` |
 | **Mettre à jour** un conteneur ou une sélection au même tag | Données du conteneur concerné, avant son remplacement, sous `/opt/dockpilot/backups/update-…/` si des données sont à copier |
 
-Les sauvegardes couvrent les volumes Docker locaux sans options et les fichiers ou dossiers montés directement en écriture. L’agent utilise les montages des conteneurs existants. Pour une copie à froid, il arrête les services en marche du périmètre concerné. Sur un projet, il tient compte des dépendances Compose. Une photothèque volumineuse peut nécessiter une longue interruption. Prévoyez la place pour les archives non compressées et une réserve de 256 Mio. La durée maximale de copie et de vérification est de quatre heures. Chaque sauvegarde est conservée sur le serveur, sans rotation automatique. Contrôlez l’espace disponible et gardez une copie indépendante hors du serveur.
+Les sauvegardes couvrent les volumes Docker locaux sans options et les fichiers ou dossiers montés directement en écriture. L’agent utilise les montages des conteneurs existants. Pour une copie à froid, il arrête les services en marche du périmètre concerné. Sur un projet, il tient compte des dépendances Compose. Une photothèque volumineuse peut nécessiter une longue interruption. Prévoyez la place pour les archives non compressées et une réserve de 256 Mio. La durée maximale de copie et de vérification est de quatre heures. Les copies sont conservées sans expiration automatique. Contrôlez l’espace disponible et exportez les archives vers un support indépendant chiffré. Le retrait manuel d’une copie locale nécessite une copie externe vérifiée.
 
 **Limites** — Les bases externes, les montages en lecture seule, les sockets, les données temporaires et la couche interne des conteneurs sont exclus. Prévoyez un export natif de votre base, en particulier si elle est externe ou si son moteur va changer. Pour PostgreSQL, la copie du volume à froid exige une version compatible du moteur pour la restauration. Les commandes ordinaires de modification du YAML, de déploiement, de restauration et de suppression ne déclenchent pas cette sauvegarde.
 
@@ -198,10 +218,10 @@ Les sauvegardes couvrent les volumes Docker locaux sans options et les fichiers 
 
 #### Vérifier une sauvegarde et préparer sa restauration
 
-1. Notez le chemin indiqué à la fin de l’opération. Protégez ce dossier privé, qui peut contenir des secrets en clair. Les copies Compose incluent les fichiers numérotés `0.yaml`, `1.yaml`… dans l’ordre de `project.json`, et le fichier `.env` du projet s’il existe.
-2. Sur le serveur, depuis le dossier de sauvegarde, lancez `sha256sum --check data.sha256`. Cette vérification couvre les archives et le manifeste `data.json`. Consultez celui-ci pour retrouver la source de chaque archive, son nom de volume éventuel et son point de montage. Ne poursuivez pas si une empreinte diffère.
-3. Pour tester une archive, créez un répertoire vide et isolé avec `dest=$(mktemp -d)` puis lancez `tar --extract --numeric-owner --acls --xattrs --selinux --file=data-001.tar --directory="$dest"`. Utilisez un répertoire différent par archive. Contrôlez le contenu, les propriétaires et les permissions. Une source de type fichier est archivée sous son nom, un dossier contient l’arborescence relative à sa racine.
-4. Testez la restauration sur une instance isolée avec des versions compatibles. Pour une restauration réelle, arrêtez les services qui écrivent, préservez les données actuelles et suivez le guide de l’éditeur pour rétablir ensemble données, configuration et images. Le bouton **Restaurer** de l’éditeur rétablit uniquement les fichiers Compose.
+1. Dans **Paramètres → Sauvegardes et restauration**, choisissez **Afficher les sauvegardes** avec un compte d’administration. Repérez la date, le projet, les montages couverts et les exclusions.
+2. Choisissez **Vérifier les empreintes**. Les nouvelles copies contrôlent aussi les fichiers Compose numérotés, `project.json` et le `.env` du projet lorsqu’il existe. En cas d’écart, conservez la copie pour diagnostic et cherchez une autre sauvegarde.
+3. Choisissez **Restaurer dans un dossier isolé**. Pour contrôler un fichier, indiquez par exemple `data-001/photos.db`. Cochez **Vérifier l’intégrité SQLite** uniquement si ce fichier est une base SQLite. Après vérification, retirez manuellement le dossier de test indiqué sur le serveur.
+4. Le [guide de restauration](docs/restauration.md) explique l’export hors hôte, la conservation et le test métier avant bascule. **Restaurer** dans l’éditeur Compose rétablit uniquement les fichiers du projet et relance les services. Cette action ne rétablit aucune donnée.
 
 #### Compatibilité Compose
 
@@ -213,9 +233,13 @@ DockPilot propose la [v4.0.0](https://github.com/immich-app/immich/releases/tag/
 
 Consultez le [guide officiel Immich](https://immich.app/blog/v4-migration). Partez de la v3 et contrôlez la version active de **VectorChord (0.4 minimum)**. DockPilot bloque une version d’image explicitement incompatible, mais ne se connecte pas à PostgreSQL pour contrôler l’extension installée. Le passage à PostgreSQL 19 est facultatif et s’effectue séparément. Préparez le téléchargement des modèles ML v2, le montage conseillé sur `/cache` et les applications mobiles Immich v3 ou v4. Après le déploiement, contrôlez la réindexation, l’ouverture des photos et la recherche.
 
+### Veille du serveur, maintenance et journal
+
+Dans **Paramètres**, déclarez les services attendus et les sondes HTTP ou TCP. Installez séparément la veille systemd si le serveur doit émettre des alertes lorsque les clients sont fermés. Configurez un relais HTTPS et un témoin externe pour détecter les battements manquants. Consultez le [guide de veille](docs/veille.md) pour les prérequis, les tests, les règles de confidentialité et la rétention du journal.
+
 ### Notifications sur Android
 
-Dans **Paramètres** (roue dentée), ouvrez **Notifications Android**. Autorisez les notifications si nécessaire puis touchez **Activer la surveillance**. Une notification persistante indique que le suivi fonctionne. **Envoyer un test** permet de vérifier les autorisations. En démo, **Tester le suivi (30 s)** simule une alerte sans connexion.
+En session **Lecture**, ouvrez **Paramètres** puis **Notifications Android**. Autorisez les notifications si nécessaire puis touchez **Activer la surveillance**. Une notification persistante indique que le suivi fonctionne. **Envoyer un test** permet de vérifier les autorisations. En démo, **Tester le suivi (30 s)** simule une alerte sans connexion.
 
 Sous **Alertes et seuils**, personnalisez les catégories et les limites. Ces préférences restent sur l’appareil.
 
@@ -223,10 +247,10 @@ Sous **Alertes et seuils**, personnalisez les catégories et les limites. Ces pr
 | --- | --- |
 | Service indisponible | Deux relevés consécutifs après arrêt ou disparition d’un service actif, ou si Docker le signale en échec de santé ou en boucle de redémarrage. Les conteneurs déjà arrêtés au démarrage du suivi sont ignorés. |
 | Surcharge | Trois relevés consécutifs à 90 % ou plus de processeur, mémoire ou disque, ou à 80 °C si la température est disponible. L’alerte se réarme après une baisse d’au moins cinq points ou degrés sous le seuil. |
-| Mises à jour | Consultation des registres au démarrage puis toutes les six heures. Alerte par nouvelle image, puis résultat d’un déploiement demandé. Aucun déploiement automatique. |
+| Mises à jour | Consultation des registres au démarrage puis toutes les six heures. Alerte par nouvelle image. En administration, le résultat du déploiement se règle séparément, sur demande. Aucun déploiement automatique. |
 | Connexion et rétablissement | Trois lectures incomplètes ou perte de la connexion SSH. Les notifications de retour à la normale sont désactivables. |
 
-L’application réalise un relevé toutes les 30 secondes et peut continuer en arrière-plan avec un service Android visible. Les alertes locales peuvent contenir le nom des conteneurs. Elles s’arrêtent avec la session SSH ou la fermeture de l’application et doivent être réactivées à la prochaine connexion. Les restrictions d’énergie et de réseau du téléphone peuvent retarder ou interrompre le suivi. Le collecteur Linux d’historique ne relaie aucune notification vers un appareil déconnecté.
+L’application réalise un relevé toutes les 30 secondes et peut continuer en arrière-plan avec un service Android visible. Le mode discret masque les noms par défaut. Les alertes récentes du serveur sont consultables après connexion, dans une limite de 50 événements sur sept jours. La liste est nettoyée lors des nouvelles alertes et peut être effacée. Chaque disque peut recevoir un seuil et une réserve minimale est configurable. Elles s’arrêtent avec la session SSH ou la fermeture de l’application et doivent être réactivées à la prochaine connexion. Les restrictions d’énergie et de réseau du téléphone peuvent retarder ou interrompre le suivi. Le collecteur Linux d’historique ne relaie aucune notification vers un appareil déconnecté.
 
 ### Modifier et sauvegarder
 
@@ -242,7 +266,7 @@ Pour un service géré par Compose, ouvrez **Projets Compose**. Choisissez un pr
 2. Cherchez une clé technique ou un nom simple, par exemple « mot de passe de la base » pour `POSTGRES_PASSWORD`. Filtrez par catégorie, par variables ou par conseils. Sélectionnez une fiche pour lire son rôle, sa clé et sa ligne. Les valeurs d’environnement restent masquées tant que vous ne choisissez pas de les afficher.
 3. Modifiez la valeur ou utilisez **+ Paramètre**, puis **Appliquer au brouillon**. L’éditeur conserve les autres lignes, les commentaires et les types YAML. **Annuler l’édition** remonte les modifications guidées en mémoire (16 étapes maximum, 4 Mo au total). Une modification manuelle en mode **Rapide** ou **YAML** efface cet historique.
 4. Le mode **Rapide** propose les champs courants des fichiers simples. Pour une ancre partagée, une fusion, un bloc multiligne ou une modification ambiguë, ouvrez le **YAML**. Cette vue peut afficher des secrets. Les grands documents restent éditables en YAML, même lorsque l’index est limité.
-5. Lancez **Valider** pour faire vérifier les fichiers par Docker Compose sur le serveur. Relisez le résumé, puis confirmez **Déployer**. L’option **Tout actualiser et déployer** de la maintenance télécharge les images du projet et applique aussi le brouillon.
+5. Lancez **Valider** pour faire vérifier les fichiers par Docker Compose sur le serveur. Relisez le projet cible, les services concernés, les exclusions de sauvegarde et les différences masquées. Confirmez ensuite **Déployer**. L’option **Tout actualiser et déployer** de la maintenance télécharge les images du projet et applique aussi le brouillon.
 
 L’**IA locale** utilise un catalogue en français et un petit classifieur supervisé intégré au programme Rust. Il rapproche les mots et les groupes de trois caractères des noms connus de 19 familles de paramètres. Seuls les noms des clés entrent dans le modèle. Il fonctionne hors ligne, sans compte ni téléchargement de modèle. Une **Suggestion locale** peut se tromper. Pour une clé inconnue, vérifiez la documentation de l’image. Le modèle ne modifie aucun réglage. Dans la configuration d’un conteneur autonome, ouvrez **IA locale · Comprendre les variables** pour retrouver ces explications.
 
@@ -257,11 +281,11 @@ L’**IA locale** utilise un catalogue en français et un petit classifieur supe
 
 ### Performances et historique
 
-Le direct interroge le serveur environ toutes les trois secondes. Certains débits et pourcentages nécessitent deux relevés. Un tiret signale une valeur indisponible. Le disque de la vue d’ensemble correspond au système de fichiers racine `/`. Pour un conteneur, 100 % de processeur correspond à un cœur logique. Un conteneur multicœur peut dépasser 100 %.
+Le direct interroge Linux environ toutes les trois secondes. Les mesures Docker s’adaptent à la latence et à la page affichée. La couverture, l’âge et le dernier succès complet distinguent un relevé partiel d’une absence de données. Certains débits et pourcentages nécessitent deux relevés. Un tiret signale une valeur indisponible. Vérifiez aussi les cartes des systèmes de fichiers associés aux montages, leurs capacités et leurs inodes. Pour un conteneur, 100 % de processeur correspond à un cœur logique. Un conteneur multicœur peut dépasser 100 %.
 
 Pour poursuivre les mesures lorsque l’application est fermée, ouvrez **Paramètres** et confirmez l’installation du collecteur. DockPilot place une copie de l’auxiliaire Rust dans `/usr/local/lib/dockpilot-monitor/` et active `dockpilot-monitor.service` et `dockpilot-monitor.timer`. Le collecteur s’exécute sur le serveur, sans secret SSH enregistré ni port réseau supplémentaire.
 
-Les relevés par minute sont conservés sept jours, puis regroupés en moyennes horaires jusqu’à trente jours. L’historique d’un conteneur suit son identifiant et recommence lors d’une recréation. La désinstallation depuis les paramètres retire le programme du collecteur et les unités systemd. La base SQLite reste sur le serveur et sa rotation automatique s’arrête.
+Les relevés par minute sont conservés sept jours, puis regroupés par heure jusqu’à trente jours. Les nouveaux agrégats conservent aussi les pics et le nombre de mesures valides. Une ancienne moyenne ne permet pas de reconstituer un pic. L’historique d’un conteneur suit son identifiant et recommence lors d’une recréation. La désinstallation depuis les paramètres retire le programme du collecteur et les unités systemd. La base SQLite reste sur le serveur et sa rotation automatique s’arrête.
 
 ## Conserver ses données lors d’une mise à jour
 
@@ -280,7 +304,7 @@ Pour remplacer le collecteur précédent, choisissez sa mise à jour dans **Para
 
 ## Dépannage
 
-**Empreinte SSH modifiée** — Gardez la connexion bloquée jusqu’à ce que vous ayez identifié la cause et vérifié la nouvelle empreinte indépendamment. Sous Windows, après une réinstallation confirmée du serveur, fermez DockPilot et sauvegardez `%APPDATA%\DockPilot\servers.json`. Retirez uniquement l’entrée de l’hôte concerné dans l’objet `trusted`, par exemple `[192.168.1.42]:22`. Conservez un JSON valide et les empreintes des autres serveurs. Relancez l’application et comparez à nouveau l’empreinte.
+**Empreinte SSH modifiée** — Gardez la connexion bloquée jusqu’à ce que vous ayez identifié la cause. Après une réinstallation légitime, ouvrez **Profils → Réassocier** et saisissez la nouvelle empreinte SHA-256 obtenue sur une console de confiance. La nouvelle clé doit correspondre avant l’envoi des identifiants. Le remplacement de la confiance intervient après authentification et ne concerne que l’IP et le port visés. Sur Android, remplacez ensuite le profil biométrique lié à l’ancienne clé.
 
 **Connexion ou transfert impossible** — Vérifiez l’adresse, le port, le VPN et les permissions Docker. Sous Windows, contrôlez la présence du dossier `agents` à côté de l’exécutable. Sous Android, les auxiliaires sont inclus dans l’APK. Vérifiez l’espace disponible dans le dossier personnel SSH et les restrictions de montage comme `noexec`.
 
@@ -301,7 +325,7 @@ Le dépôt est un espace de travail Cargo en Rust 2024. Exécutez les commandes 
 
 ### Application Windows 11 ARM64
 
-Installez Rust via rustup, les outils de compilation Visual Studio pour C++ ARM64 et le SDK Windows. Dans PowerShell sur le PC ARM64, lancez les tests puis le bureau en mode développement.
+Installez Rust via rustup, les outils de compilation Visual Studio pour C++ ARM64 et le SDK Windows. Avant toute compilation Windows, y compris les tests, préparez les deux auxiliaires Linux vérifiés dans `target/agents/` à la racine du dépôt ou indiquez leur dossier via `DOCKPILOT_AGENTS`. Le script de compilation contrôle le type ELF et l’architecture, puis lie leurs empreintes SHA-256 à l’exécutable. La session administrative contrôle les octets avant transfert. Dans PowerShell sur le PC ARM64, lancez les tests puis le bureau en mode développement.
 
 ```powershell
 rustup toolchain install stable-aarch64-pc-windows-msvc --profile minimal
@@ -364,7 +388,7 @@ signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 
 ### Publication et signature avec GitHub Actions
 
-Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 15 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, une fois la signature Android configurée, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Chaque nouveau tag poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
+Le [workflow de distribution](.github/workflows/windows-arm64.yml) compile les deux auxiliaires Linux, le programme Windows et l’APK Android. Avant la signature de distribution, il lance l’APK ARM64 sur un émulateur Android 15 avec une clé de test et conserve les captures de la connexion et de la démo dans l’artefact **android-test**. Sur `main`, une fois la signature Android configurée, la CI produit l’artefact **DockPilot-distribution** sans créer de publication. Vous pouvez aussi lancer le workflow depuis **Actions**. Un nouveau tag de version sémantique poussé déclenche une publication GitHub Releases après réussite du workflow, y compris pour les préversions. Un tag contenant `-recette.`, par exemple `v2.7.0-recette.1`, s’arrête après les contrôles sans publication. Le workflow vérifie les dépendances, la signature, l’attestation, la mise à niveau Android sur émulateur et l’ouverture du ZIP avec un profil Windows existant. Les identités de signature et le compteur Android doivent être conservés. [Le contrôle qualité](.github/workflows/quality.yml) relance aussi les tests, Clippy, le formatage et RustSec chaque semaine et sur les demandes de fusion. Par exemple, utilisez `v2.1.0` pour une version stable et `v2.1.0-rc.1` pour une préversion.
 
 Utilisez de préférence un tag de version sémantique comme `v2.2.0`. L’exécutable Windows et l’APK reprennent alors automatiquement ce numéro. Pour les compilations hors tag, la version provient du `Cargo.toml` du dépôt. Poussez les tags un à un depuis le commit à distribuer. Un tag existant et sa publication ne doivent pas être réutilisés pour remplacer des fichiers.
 
@@ -388,4 +412,4 @@ En cas de perte du secret, restaurez le dossier de sauvegarde sur un poste de co
 
 #### Signature Windows
 
-Dans **Settings → Secrets and variables → Actions**, `WINDOWS_CERTIFICATE_BASE64` contient le PFX de signature de code avec sa clé privée, encodé en Base64. `WINDOWS_CERTIFICATE_PASSWORD` contient son mot de passe. Sans PFX, le workflow crée un certificat de test Windows. Un PFX invalide bloque la signature.
+Dans **Settings → Secrets and variables → Actions**, `WINDOWS_CERTIFICATE_BASE64` contient le PFX de signature de code avec sa clé privée, encodé en Base64. `WINDOWS_CERTIFICATE_PASSWORD` contient son mot de passe. Avec un PFX, définir la variable Actions `WINDOWS_SIGNER_SHA256` avec les 64 chiffres hexadécimaux du SHA-256 du certificat public. Son absence ou une différence bloque la signature. Sans PFX ni empreinte attendue, le workflow crée un certificat de test Windows. Un PFX invalide bloque la signature.

@@ -254,6 +254,18 @@ struct Mock {
 
 impl deploy::Runtime for Mock {
     fn inspect(&self, key: &str) -> Result<Value> {
+        if self.called(&["stop", key])
+            && !self.called(&["start", key])
+            && self.fault != "old_failed"
+            || key == id(2) && self.called(&["stop", key]) && self.fault != "stuck"
+        {
+            let mut c = self.before.clone();
+            c["Id"] = json!(key);
+            c["State"]["Running"] = json!(false);
+            c["State"]["Status"] = json!("exited");
+            c["HostConfig"]["RestartPolicy"]["Name"] = json!("no");
+            return Ok(c);
+        }
         if key == id(1) {
             let mut c = self.before.clone();
             if let Some(rename) = self
@@ -295,7 +307,7 @@ impl deploy::Runtime for Mock {
             new["ImageManifestDescriptor"]["platform"] =
                 json!({"architecture":"amd64","os":"linux"});
         }
-        if matches!(self.fault, "unhealthy" | "stuck" | "old_failed") {
+        if matches!(self.fault, "unhealthy" | "stuck") {
             new["State"]["Health"]["Status"] = json!("unhealthy");
         }
         if self.fault == "restarting" {
@@ -315,7 +327,7 @@ impl deploy::Runtime for Mock {
         if args[0] == "start" && args[1] == id(2) && self.fault == "start" {
             bail!("startup");
         }
-        if args[0] == "rm" && self.fault == "stuck" {
+        if args[0] == "rename" && args[1] == id(2) && self.fault == "old_failed" {
             bail!("busy");
         }
         Ok(())
@@ -374,7 +386,7 @@ fn blocks_dependent_networks_privilege_changes_and_unexpected_mounts() -> Result
 }
 
 #[test]
-fn never_restart_old_writer_if_candidate_cannot_be_removed() {
+fn never_restart_old_writer_if_candidate_cannot_be_stopped() {
     let mock = Mock::new(true, true, "stuck");
     assert!(mock.run().unwrap_err().to_string().contains("incomplète"));
     assert!(!mock.called(&["start", &id(1)]));
@@ -438,19 +450,25 @@ fn failed_restoration_is_detected_even_after_successful_start_command() {
     let mock = Mock::new(true, true, "old_failed");
     let msg = mock.run().unwrap_err().to_string();
     assert!(mock.called(&["start", &id(1)]));
-    assert!(msg.contains("contrôle de santé") && msg.contains("incomplète"));
+    assert!(msg.contains("indisponible") && msg.contains("incomplète"));
 }
 
 #[test]
-fn startup_failure_restores_old_name_policy_and_state_without_deleting_volumes() {
+fn possible_schema_change_freezes_both_containers_on_failure() {
     for fault in ["start", "unhealthy", "restarting"] {
-        let mock = Mock::new(true, true, fault);
-        assert!(mock.run().unwrap_err().to_string().contains("restauré"));
-        assert!(mock.called(&["rm", &id(2)]));
-        assert!(mock.called(&["rename", &id(1), "api"]));
-        assert!(mock.called(&["update", "--restart=on-failure:4", &id(1)]));
-        assert!(mock.called(&["start", &id(1)]));
-        assert!(!mock.called(&["rm", &id(1)]));
+        for compose in [true, false] {
+            let mock = Mock::new(compose, true, fault);
+            let error = mock.run().unwrap_err().context("Sauvegarde des données");
+            assert!(error.is::<deploy::RecoveryRequired>());
+            assert!(format!("{error:#}").contains("deux versions sont arrêtées"));
+            assert!(mock.called(&["update", "--restart=no", &id(2)]));
+            assert!(mock.called(&["stop", &id(2)]));
+            assert!(!mock.called(&["rm", &id(2)]));
+            assert!(!mock.called(&["rename", &id(1), "api"]));
+            assert!(!mock.called(&["update", "--restart=on-failure:4", &id(1)]));
+            assert!(!mock.called(&["start", &id(1)]));
+            assert!(!mock.called(&["rm", &id(1)]));
+        }
     }
 }
 

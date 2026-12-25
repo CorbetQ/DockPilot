@@ -2,6 +2,10 @@
 //! the interactive terminal and the lifetime of the temporary Linux agent.
 mod elevation;
 mod files;
+pub(crate) use files::redact;
+mod privileges;
+use privileges::Access;
+pub(super) use privileges::EXPIRED;
 #[cfg(test)]
 mod tests;
 
@@ -38,12 +42,14 @@ use zeroize::Zeroizing;
 use std::env;
 const MIB: usize = 1024 * 1024;
 const DOCKER: &str = "docker --host unix:///var/run/docker.sock";
-const MISMATCH: &str = "Empreinte SSH modifiée. Connexion bloquée. Vérifiez le serveur avant de réinitialiser la confiance.";
+const MISMATCH: &str = "Empreinte SSH modifiée. Connexion bloquée. Vérifiez la clé sur la console du serveur avant de choisir Profils puis Réassocier.";
 type SshChannel = Channel<client::Msg>;
 type Emit = Arc<dyn Fn(Option<Vec<u8>>) + Send + Sync>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Profile {
+    #[serde(default)]
+    name: String,
     host: IpAddr,
     port: u16,
     user: String,
@@ -59,6 +65,8 @@ struct Profile {
 struct Settings {
     trusted: BTreeMap<String, String>,
     last: Option<Profile>,
+    #[serde(default)]
+    profiles: Vec<Profile>,
 }
 
 fn settings_path() -> Result<PathBuf> {
@@ -91,16 +99,99 @@ pub fn profile() -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn remember(path: &Path, profile: Profile, fingerprint: &str) -> Result<()> {
+pub(super) fn profiles() -> Result<Vec<Value>> {
+    Ok(list_profiles(settings(&settings_path()?)?))
+}
+
+fn list_profiles(mut conf: Settings) -> Vec<Value> {
+    if conf.profiles.is_empty()
+        && let Some(last) = conf.last.take()
+    {
+        conf.profiles.push(last);
+    }
+    let mut list = Vec::new();
+    for p in &conf.profiles {
+        let mut v = json!(p);
+        v["trusted"] = json!(conf.trusted.get(&format!("[{}]:{}", p.host, p.port)));
+        list.push(v);
+    }
+    // Older versions remembered only one account but pinned all hosts. A
+    // removed profile should not strand a user with an inaccessible stale pin.
+    for (endpoint, pin) in conf.trusted {
+        let Some((host, port)) = endpoint.strip_prefix('[').and_then(|v| v.split_once("]:")) else {
+            continue;
+        };
+        let (Ok(host), Ok(port)) = (host.parse::<IpAddr>(), port.parse::<u16>()) else {
+            continue;
+        };
+        if !conf
+            .profiles
+            .iter()
+            .any(|p| p.host == host && p.port == port)
+        {
+            list.push(
+                json!({"host":host,"port":port,"user":"dockpilot-view","access":"Observe",
+                "by_key":true,"trusted":pin,"trustOnly":true}),
+            );
+        }
+    }
+    list
+}
+
+fn remember(
+    path: &Path,
+    profile: Profile,
+    fingerprint: &str,
+    replaced: Option<&str>,
+) -> Result<()> {
     let mut config = settings(path)?;
     let address = SocketAddr::new(profile.host, profile.port);
     let key = format!("[{}]:{}", address.ip(), address.port());
-    let saved = config
-        .trusted
-        .entry(key)
-        .or_insert_with(|| fingerprint.to_owned());
-    ensure!(saved == fingerprint, MISMATCH);
+    if let Some(old) = replaced {
+        ensure!(
+            config.trusted.get(&key).map(String::as_str) == Some(old),
+            MISMATCH
+        );
+        config.trusted.insert(key, fingerprint.to_owned());
+    } else {
+        let saved = config
+            .trusted
+            .entry(key)
+            .or_insert_with(|| fingerprint.to_owned());
+        ensure!(saved == fingerprint, MISMATCH);
+    }
+    // Upgrade v1 settings on the first successful login. Only account metadata
+    // and the host pin go to disk. A profile name never selects a trust anchor.
+    if config.profiles.is_empty()
+        && let Some(last) = config.last.take()
+    {
+        config.profiles.push(last);
+    }
+    config.profiles.retain(|p| {
+        (p.host, p.port, &p.user, p.access)
+            != (profile.host, profile.port, &profile.user, profile.access)
+    });
+    config.profiles.insert(0, profile.clone());
     config.last = Some(profile);
+    persist(path, &config)
+}
+
+pub(super) fn remove_profile(profile: &Value) -> Result<()> {
+    let path = settings_path()?;
+    let mut config = settings(&path)?;
+    let removed: Profile = serde_json::from_value(profile.clone())?;
+    let keep = |p: &Profile| {
+        (p.host, p.port, &p.user, p.access)
+            != (removed.host, removed.port, &removed.user, removed.access)
+    };
+    config.profiles.retain(keep);
+    if config.last.as_ref().is_some_and(|p| !keep(p)) {
+        config.last = config.profiles.first().cloned();
+    }
+    persist(&path, &config)
+}
+
+fn persist(path: &Path, config: &Settings) -> Result<()> {
     let dir = path.parent().context("Dossier de profil incorrect.")?;
     fs::create_dir_all(dir)?;
     let tmp = NamedTempFile::new_in(dir)?;
@@ -217,6 +308,32 @@ async fn login(
             MISMATCH
         );
     }
+    let replaced = if let Some(key) = p.get("rotation") {
+        ensure!(p.get("pin").is_none(), MISMATCH);
+        let old = text(key, "old")?;
+        let new = text(key, "new")?;
+        ensure!(
+            expected.as_deref() == Some(old) && old != new && new.starts_with("SHA256:"),
+            MISMATCH
+        );
+        Some(old)
+    } else {
+        None
+    };
+    // The operator enters the independently obtained *new* key. Never send
+    // credentials on a mismatch, even while the rotation dialog is armed.
+    let expected = if replaced.is_some() {
+        Some(text(&p["rotation"], "new")?.to_owned())
+    } else {
+        expected
+    };
+    let access: super::access::Mode =
+        serde_json::from_value(p["access"].clone()).unwrap_or_default();
+    let observer = access == super::access::Mode::Observe;
+    ensure!(
+        !observer || (user != "root" && elevation.is_none()),
+        "La lecture seule exige un compte dédié sans droits Docker ou root."
+    );
     let handler = HostCheck {
         expected,
         verify: Some(Box::new(verify)),
@@ -262,17 +379,32 @@ async fn login(
     remember(
         path,
         Profile {
+            name: p["name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect(),
             host,
             port,
             user: user.to_owned(),
-            access: serde_json::from_value(p["access"].clone()).unwrap_or_default(),
+            access,
             by_key: p["method"] == "key",
             separate_password: p["separate_password"] == true,
         },
         fingerprint,
+        replaced,
     )
     .context("Enregistrement du profil SSH impossible.")?;
-    Ok(Session::new(session, elevation, fingerprint.clone()))
+    Ok(Session::new(
+        session,
+        elevation,
+        fingerprint.clone(),
+        user.to_owned(),
+        observer,
+    ))
 }
 
 // Ignore stderr: it can contain credentials, environment variables or YAML.
@@ -400,6 +532,27 @@ async fn deploy(
     ssh: Session,
     #[cfg(any(test, not(target_os = "android")))] agents: &Path,
 ) -> Result<Remote> {
+    if ssh.observer {
+        // The observer never uploads code or invokes a general-purpose shell.
+        // An SSH ForceCommand can bind the account to this exact operation.
+        const OBSERVER: &str = "exec /usr/bin/sudo -n -- /usr/local/sbin/dockpilot-observer";
+        let handshake=run(&ssh,OBSERVER,br#"{"op":"observerHello"}"#.to_vec(),4096,15)
+            .await.context("Lecture indisponible. Installez la commande DockPilot pour un compte d’observation dédié et vérifiez ses droits.")?;
+        let hello: Value = serde_json::from_slice(&handshake)
+            .context("Réponse de la commande de lecture invalide.")?;
+        ensure!(
+            hello["value"]["role"] == "observer" && hello["value"]["protocol"] == 1,
+            "Agent de lecture incompatible. Vérifiez l’installation serveur."
+        );
+        return Ok(Remote {
+            ssh,
+            agent: OBSERVER.into(),
+            guard: Mutex::new(None),
+            terminal: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            access: Access::new(true),
+        });
+    }
     let check =
         format!("{DOCKER} version --format '{{{{.Server.Version}}}}' >/dev/null && uname -m");
     let arch = run(&ssh, &check, vec![], 128, 15).await.map_err(|err| {
@@ -422,6 +575,8 @@ async fn deploy(
         )?
     };
     ensure!(!binary.is_empty(), "Auxiliaire Linux vide.");
+    #[cfg(windows)]
+    crate::integrity::verify(arch, &binary)?;
     let (guard, dir) = timeout(Duration::from_secs(15), start_guard(&ssh))
         .await?
         .context(
@@ -447,6 +602,7 @@ test -x {dir}/agent"#,
         guard: Mutex::new(Some(guard)),
         terminal: Mutex::new(None),
         closed: AtomicBool::new(false),
+        access: Access::new(false),
     })
 }
 
@@ -474,6 +630,7 @@ pub struct Remote {
     guard: Mutex<Option<SshChannel>>,
     terminal: Mutex<Option<Terminal>>,
     closed: AtomicBool,
+    access: Access,
 }
 
 struct Terminal {
@@ -583,6 +740,7 @@ impl Remote {
 
     pub async fn call(&self, op: &str, p: Value, emit: Emit) -> Result<Value> {
         ensure!(!self.is_closed(), "Session SSH fermée.");
+        let _request = self.access.authorize(op, &p)?;
         match op {
             "logs" | "files" | "preview" | "download" => files::service(&self.ssh, op, &p).await,
             "terminalOpen" | "terminalClose" | "terminalWrite" | "terminalResize" => {
@@ -594,18 +752,19 @@ impl Remote {
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
             | "composeApply" | "composeMigrate" | "history" | "live" | "collector"
             | "checkUpdates" | "alertSnapshot" | "updateContainer" | "sshRootStatus"
-            | "sshRootSet" => {
+            | "sshRootSet" | "operations" | "incidents" | "recovery" => {
                 let seconds = match op {
                     "composeApply" if p["action"] == "update" => 6 * 3600,
                     "composeApply" | "recreate" => 900,
                     "composeMigrate" if p["action"] == "preview" => 360,
-                    "composeMigrate" | "updateContainer" => 6 * 3600,
+                    "composeMigrate" | "updateContainer" | "recovery" => 6 * 3600,
                     "checkUpdates" => 110,
                     "sshRootSet" => 150,
                     "live" | "alertSnapshot" => 20,
                     _ => 120,
                 };
-                let input = serde_json::to_vec(&json!({"op":op,"payload":p}))?;
+                let input =
+                    serde_json::to_vec(&json!({"op":op,"payload":p,"initialUser":self.ssh.user}))?;
                 ensure!(input.len() <= 16 * MIB, "Requête trop volumineuse.");
                 let result = run(&self.ssh, &self.agent, input, 32 * MIB, seconds).await?;
                 let mut response: Value =

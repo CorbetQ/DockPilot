@@ -4,22 +4,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-fn disk_space() -> Option<(u64, u64)> {
-    let mut buf = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: the C string is static. libc fills the entire statvfs on success.
-    let stat = unsafe {
-        if libc::statvfs(c"/".as_ptr(), buf.as_mut_ptr()) != 0 {
-            return None;
-        }
-        buf.assume_init()
-    };
-    let blocks = stat.f_blocks as u64;
-    let unit = stat.f_frsize as u64;
-    Some((
-        blocks.checked_sub(stat.f_bfree as u64)?.checked_mul(unit)?,
-        blocks.checked_mul(unit)?,
-    ))
-}
+use super::filesystems;
+use std::time::{Duration, Instant};
 
 fn temperature() -> Option<f64> {
     for (dir, name, value) in [
@@ -146,13 +132,13 @@ pub(super) fn host() -> Result<Value> {
     let ram = total
         .zip(kib("MemAvailable:"))
         .and_then(|(a, b)| a.checked_sub(b));
-    let disk = disk_space();
+    let disk = filesystems::stats("/").unwrap_or(Value::Null);
     let io = disk_io();
     let net = network();
     Ok(json!({
         "boot":boot.trim(), "time":now_ms(), "uptime":uptime, "ticks":ticks,
         "busy":ticks-cpu[3]-cpu[4], "ram":ram, "ramTotal":total,
-        "disk":disk.map(|p| p.0), "diskTotal":disk.map(|p| p.1),
+        "disk":disk["used"], "diskTotal":disk["usable"],
         "rx":net.map(|p| p.0), "tx":net.map(|p| p.1),
         "read":io.map(|p| p.0), "write":io.map(|p| p.1), "temp":temperature()
     }))
@@ -204,27 +190,92 @@ pub(super) fn docker_stats(row: &Value) -> Value {
     })
 }
 
-pub(super) fn snapshot() -> Result<Value> {
+fn docker_get(uri: &str) -> Result<Value> {
+    engine("GET", uri, None, 2)
+}
+
+fn volumes(host: &mut Value, rows: Option<&[Value]>, get: &impl Fn(&str) -> Result<Value>) {
+    let info = get("/info").ok();
+    let root = info.as_ref().and_then(|v| v["DockerRootDir"].as_str());
+    host["filesystems"] = filesystems::list(rows.unwrap_or_default(), root);
+    host["storagePartial"] = json!(
+        rows.is_none()
+            || root.is_none()
+            || host["filesystems"].as_array().is_none_or(
+                |disks| disks.is_empty() || disks.iter().any(|d| d["available"].is_null())
+            )
+    );
+}
+
+pub(super) fn for_alerts() -> Result<Value> {
+    let mut data = host()?;
+    let containers = docker_get("/containers/json?all=1").ok();
+    volumes(
+        &mut data,
+        containers
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        &docker_get,
+    );
+    Ok(data)
+}
+
+// Never queue a new batch close to the SSH deadline. Continue from the
+// skipped IDs on the next pass so a slow engine cannot starve the same IDs.
+fn take_snapshot(
+    request: &Value,
+    budget: Duration,
+    get: impl Fn(&str) -> Result<Value> + Sync,
+) -> Result<Value> {
+    let begin = Instant::now();
     let mut raw = json!({"": host().context("Mesures Linux indisponibles. Vérifiez /proc.")?});
-    // Docker can be starting up or down. Continue collecting Linux data.
-    let Ok(Value::Array(rows)) = engine("GET", "/containers/json", None, 2) else {
+    let listing = get("/containers/json").ok();
+    let rows = listing.as_ref().and_then(Value::as_array);
+    volumes(&mut raw[""], rows.map(Vec::as_slice), &get);
+    let Some(rows) = rows else {
+        raw[""]["coverage"] = json!({"expected":null,"measured":0,"partial":true,"reason":"Inventaire Docker indisponible"});
         return Ok(raw);
     };
-    let ids: Vec<_> = rows
+    let mut ids: Vec<_> = rows
         .iter()
         .filter_map(|v| v["Id"].as_str())
         .filter(|id| valid_id(id))
         .collect();
+    let priority = request["priority"]
+        .as_str()
+        .and_then(|focus| ids.iter().position(|&id| id == focus))
+        .map(|index| ids.remove(index));
+    let size = ids.len().max(1);
+    let offset = (request["offset"].as_u64().unwrap_or_default() as usize) % size;
+    ids.rotate_left(offset);
+    if let Some(id) = priority {
+        ids.insert(0, id);
+    }
+    let get = &get;
+    let mut tried = 0;
     for batch in ids.chunks(4) {
+        if tried != 0 && begin.elapsed() >= budget {
+            break;
+        }
         std::thread::scope(|scope| {
             let requests: Vec<_> = batch
                 .iter()
                 .map(|&id| {
                     scope.spawn(move || {
                         let uri = format!("/containers/{id}/stats?stream=false&one-shot=true");
-                        engine("GET", &uri, None, 2)
-                            .ok()
-                            .map(|data| (id, docker_stats(&data)))
+                        let row = get(&uri).ok()?;
+                        let mut stats = docker_stats(&row);
+                        // A zero-value object while the process disappears is not a sample.
+                        if stats["ram"].is_null()
+                            && stats["ticks"].is_null()
+                            && stats["rx"].is_null()
+                        {
+                            return None;
+                        }
+                        stats["delayMs"] = json!(begin.elapsed().as_millis());
+                        stats["time"] = json!(now_ms());
+                        Some((id, stats))
                     })
                 })
                 .collect();
@@ -234,6 +285,136 @@ pub(super) fn snapshot() -> Result<Value> {
                 }
             }
         });
+        tried += batch.len();
     }
+    let measured = raw.as_object().unwrap().len() - 1;
+    raw[""]["coverage"] = json!({"expected":rows.len(),"measured":measured,"partial":measured!=rows.len(),
+        "skipped":ids.len()-tried, "errors":rows.len()-measured-(ids.len()-tried),
+        "next":(offset+tried-usize::from(priority.is_some()))%size,"durationMs":begin.elapsed().as_millis()});
     Ok(raw)
+}
+
+pub(super) fn snapshot(request: &Value) -> Result<Value> {
+    take_snapshot(request, Duration::from_secs(11), docker_get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic(
+        count: usize,
+        latency: u64,
+        budget: Duration,
+        p: &Value,
+        fail: bool,
+    ) -> Result<Value> {
+        take_snapshot(p, budget, |url| match url {
+            "/info" => Ok(json!({"DockerRootDir":"/var/lib/docker"})),
+            "/containers/json" => Ok(Value::Array(
+                (0..count)
+                    .map(|i| json!({"Id":format!("{i:012x}")}))
+                    .collect(),
+            )),
+            _ if fail && url.contains("/000000000001/") => anyhow::bail!("indisponible"),
+            _ => {
+                std::thread::sleep(Duration::from_millis(latency));
+                Ok(json!({"memory_stats":{"usage":1}}))
+            }
+        })
+    }
+
+    #[test]
+    fn partial_response_keeps_host_and_counts_only_successes() -> Result<()> {
+        let raw = synthetic(2, 0, Duration::from_secs(2), &Value::Null, true)?;
+        let data = super::super::live_sample(raw, &Value::Null, 30.)?;
+        assert_eq!(data["coverage"]["expected"], 2);
+        assert_eq!(data["coverage"]["measured"], 1);
+        assert_eq!(data["coverage"]["partial"], true);
+        assert_eq!(data["coverage"]["errors"], 1);
+        assert!(data["disk"].is_number());
+        assert_eq!(data["containers"].as_object().unwrap().len(), 1);
+        let empty = take_snapshot(&Value::Null, Duration::ZERO, |_| anyhow::bail!("absent"))?;
+        assert_eq!(empty[""]["coverage"]["partial"], true);
+        assert!(empty[""]["coverage"]["expected"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn round_robin_on_timeout_and_visible_first() -> Result<()> {
+        let raw = synthetic(
+            9,
+            0,
+            Duration::ZERO,
+            &json!({"priority":"000000000008"}),
+            false,
+        )?;
+        assert!(raw["000000000008"].is_object());
+        assert_eq!(raw[""]["coverage"]["skipped"], 5);
+        let next = synthetic(
+            9,
+            0,
+            Duration::ZERO,
+            &json!({"priority":"000000000008","offset":raw[""]["coverage"]["next"]}),
+            false,
+        )?;
+        assert!(next["000000000003"].is_object());
+        assert!(next["000000000004"].is_object());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Simulated Docker API latency measurement"]
+    fn measure_bounded_stats() -> Result<()> {
+        fn cpu() -> f64 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: ts is an initialized, writable timespec.
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
+                0
+            );
+            ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+        }
+        for n in [26, 100] {
+            let mut wall = Vec::new();
+            let mut host_times = Vec::new();
+            let cpu_start = cpu();
+            let run = Instant::now();
+            let mut ages = Vec::new();
+            for _ in 0..5 {
+                let begin = Instant::now();
+                let worker = std::thread::spawn(move || {
+                    synthetic(n, 320, Duration::from_secs(11), &Value::Null, false)
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                let at = Instant::now();
+                let _ = super::super::handle("live", &json!({"hostOnly":true}))?;
+                host_times.push(at.elapsed().as_millis());
+                let raw = worker.join().unwrap()?;
+                wall.push(begin.elapsed().as_millis());
+                assert_eq!(raw[""]["coverage"]["measured"], n);
+                let oldest = raw
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(key, _)| !key.is_empty())
+                    .filter_map(|(_, item)| item["time"].as_i64())
+                    .min()
+                    .unwrap();
+                ages.push(now_ms() - oldest);
+            }
+            let load = (cpu() - cpu_start) * 100. / run.elapsed().as_secs_f64();
+            wall.sort();
+            host_times.sort();
+            ages.sort();
+            eprintln!(
+                "{n} Docker services, latency=320 ms, elapsed samples in ms: {wall:?}; p95={} ms; host p95={} ms; oldest age p95={} ms; process CPU {load:.2}%",
+                wall[4], host_times[4], ages[4]
+            );
+        }
+        Ok(())
+    }
 }

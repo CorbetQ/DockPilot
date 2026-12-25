@@ -1,5 +1,7 @@
 mod docker;
+mod guard;
 mod monitor;
+mod observe;
 mod ssh_root;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -17,6 +19,9 @@ fn dispatch() -> Result<Value> {
     let input: Value = serde_json::from_slice(&buffer)?;
     let op = input["op"].as_str().unwrap_or_default();
     let payload = &input["payload"];
+    if std::env::args().nth(1).as_deref() == Some("--observe") {
+        return observe::handle(op, payload);
+    }
     if op == "updateContainer"
         || (op == "composeMigrate" && payload["action"] == "apply")
         || (op == "composeApply" && payload["action"] == "update")
@@ -30,18 +35,24 @@ fn dispatch() -> Result<Value> {
             "Protection de la session SSH indisponible."
         );
     }
-    match op {
+    guard::track(&input, op, payload, || match op {
+        "operations" => guard::handle(payload),
+        "incidents" => guard::incidents(),
         "sshRootStatus" | "sshRootSet" => ssh_root::handle(op, payload),
         // Keep host alerts available even if Docker is unavailable, and vice versa.
         "alertSnapshot" => Ok(json!({
             "live":monitor::alert_sample(payload).ok(),
+            "incidents":guard::incidents().ok(),
             "inventory":docker::service_states().ok()
         })),
         "live" | "history" | "collector" => monitor::handle(op, payload),
         _ => docker::handle(op, payload),
-    }
+    })
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("watch") {
+        return guard::tick();
+    }
     if std::env::args().nth(1).as_deref() == Some("collect") {
         return monitor::collect();
     }

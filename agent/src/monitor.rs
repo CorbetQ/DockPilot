@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod filesystems;
 mod history;
 mod probe;
 mod service;
@@ -39,6 +40,15 @@ fn measure(raw: &Value, previous: &Value, max_interval: f64) -> Value {
     if let Some(items) = raw.as_object() {
         for (id, current) in items {
             let last = &previous[id];
+            // Individual Docker requests from a batch may finish many
+            // seconds after the host sample, especially on a large machine.
+            let elapsed = elapsed
+                .map(|dt| {
+                    dt + (current["delayMs"].as_f64().unwrap_or_default()
+                        - last["delayMs"].as_f64().unwrap_or_default())
+                        / 1000.
+                })
+                .filter(|&dt| dt > 0. && dt <= max_interval);
             let delta = |k: &str| -> Option<f64> {
                 elapsed?;
                 Some(current[k].as_u64()?.checked_sub(last[k].as_u64()?)? as f64)
@@ -60,9 +70,21 @@ fn measure(raw: &Value, previous: &Value, max_interval: f64) -> Value {
                 sample[key] = json!(delta(key).zip(elapsed).map(|(diff, dt)| diff / dt));
             }
             if id.is_empty() {
-                for key in ["time", "disk", "diskTotal", "temp", "uptime"] {
+                for key in [
+                    "time",
+                    "disk",
+                    "diskTotal",
+                    "temp",
+                    "uptime",
+                    "coverage",
+                    "filesystems",
+                    "storagePartial",
+                ] {
                     sample[key] = current[key].clone();
                 }
+            }
+            if !id.is_empty() {
+                sample["time"] = current["time"].clone();
             }
             samples[id] = sample;
         }
@@ -70,13 +92,18 @@ fn measure(raw: &Value, previous: &Value, max_interval: f64) -> Value {
     samples
 }
 
-fn live_sample(raw: Value, previous: &Value, max_interval: f64) -> Result<Value> {
+fn live_sample(mut raw: Value, previous: &Value, max_interval: f64) -> Result<Value> {
     let mut points = measure(&raw, previous, max_interval);
     let mut result = points
         .as_object_mut()
         .and_then(|map| map.remove(""))
         .context("Relevé de l’hôte absent.")?;
     result["containers"] = points;
+    if let Some(host) = raw[""].as_object_mut() {
+        for key in ["coverage", "filesystems", "storagePartial"] {
+            host.remove(key);
+        }
+    }
     result["_baseline"] = raw;
     Ok(result)
 }
@@ -85,7 +112,7 @@ fn live_sample(raw: Value, previous: &Value, max_interval: f64) -> Result<Value>
 const ALERT_INTERVAL_LIMIT: f64 = 45.;
 pub(super) fn alert_sample(p: &Value) -> Result<Value> {
     live_sample(
-        json!({"":probe::host()?}),
+        json!({"":probe::for_alerts()?}),
         &p["_baseline"],
         ALERT_INTERVAL_LIMIT,
     )
@@ -95,7 +122,11 @@ pub fn handle(op: &str, p: &Value) -> Result<Value> {
     let paths = service::Paths::system();
     match op {
         "live" => {
-            let raw = probe::snapshot()?;
+            let raw = if p["hostOnly"] == true {
+                json!({"":probe::host()?})
+            } else {
+                probe::snapshot(p)?
+            };
             live_sample(raw, &p["_baseline"], 30.)
         }
         "history" => {
@@ -130,5 +161,5 @@ pub fn handle(op: &str, p: &Value) -> Result<Value> {
 pub fn collect() -> Result<()> {
     let paths = service::Paths::system();
     paths.check_state()?;
-    history::record(&paths.db(), &probe::snapshot()?)
+    history::record(&paths.db(), &probe::snapshot(&Value::Null)?)
 }

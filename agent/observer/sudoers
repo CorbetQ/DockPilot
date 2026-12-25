@@ -1,0 +1,3 @@
+# The empty argument list is intentional. A path alone permits arbitrary arguments.
+Defaults:dockpilot-view env_reset, !use_pty
+dockpilot-view ALL=(root) NOPASSWD:NOSETENV: /usr/local/sbin/dockpilot-observer ""

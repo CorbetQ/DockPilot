@@ -27,7 +27,7 @@ mkdir -p "$dir"/{assets/agents,res/drawable-nodpi,res/drawable,lib/"$abi",bridge
 bridge="$dir/bridge"
 cargo run --locked -p dockpilot-android-bridge -- "$bridge"
 "$tools/d8" --min-api 26 --lib "$jar" --output "$dir" \
-  "$bridge/MonitorService.class" "$bridge/BiometricCallback.class"
+  "$bridge/MonitorService.class" "$bridge/BiometricCallback.class" "$bridge/LocalActivity.class"
 for arch in aarch64 x86_64; do
   cp "$agents/dockpilot-agent-$arch" "$dir/assets/agents/"
 done
@@ -40,6 +40,9 @@ cd "$dir"
 "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep ' T ANativeActivity_onCreate$'
 for method in onStartCommand stopped; do
   "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep " T Java_com_corbetq_dockpilot_MonitorService_${method}$"
+done
+for method in route onActivityResult; do
+  "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep " T Java_com_corbetq_dockpilot_LocalActivity_${method}$"
 done
 for method in onAuthenticationSucceeded onAuthenticationError onClick; do
   "$ndk/llvm-nm" -D "lib/$abi/libdockpilot.so" | grep " T Java_com_corbetq_dockpilot_BiometricCallback_${method}$"

@@ -117,10 +117,12 @@ fn guard_writers(previous: &[Value], name: Option<&str>, stopped: bool) -> Resul
 fn private_dir(state: &Path, prefix: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(state)?;
     fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
+    write_file(&dir.path().join(".pending"), "1", None)?;
     Ok(dir)
 }
 
 fn finish(dir: tempfile::TempDir, state: &Path) -> Result<PathBuf> {
+    fs::remove_file(dir.path().join(".pending"))?;
     File::open(dir.path())?.sync_all()?;
     let saved = dir.keep();
     File::open(state)?.sync_all()?;

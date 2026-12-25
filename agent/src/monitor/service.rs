@@ -157,6 +157,7 @@ pub(super) fn status(paths: &Paths, manager: &impl Manager) -> Value {
             .unwrap_or(false);
     let latest = history::latest(&paths.db());
     let last = latest.as_ref().ok().copied().flatten();
+    let fresh = last.is_some_and(|t| (0..=180_000).contains(&now_ms().saturating_sub(t)));
     let detail = if latest.is_err() {
         "La base de mesures est inaccessible."
     } else if !manager.available() {
@@ -167,12 +168,12 @@ pub(super) fn status(paths: &Paths, manager: &impl Manager) -> Value {
         "Ancien collecteur détecté. La mise à jour conserve votre historique."
     } else if !active {
         "Collecteur installé, minuterie inactive."
-    } else if last.is_none_or(|t| now_ms().saturating_sub(t) > 180000) {
+    } else if !fresh {
         "Minuterie active, mais aucune mesure récente. Vérifiez dockpilot-monitor.service."
     } else {
         "Une mesure par minute, historique conservé 30 jours."
     };
-    let mut result = json!({"installed":installed,"active":active,"detail":detail});
+    let mut result = json!({"installed":installed,"active":active,"fresh":fresh,"detail":detail});
     if let Some(ts) = last {
         result["last"] = json!(ts)
     }

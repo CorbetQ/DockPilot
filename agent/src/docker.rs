@@ -259,6 +259,9 @@ fn ports(c: &Value) -> Vec<Value> {
 fn service_state(c: &Value) -> Value {
     let name = text(&c["Names"][0]).trim_start_matches('/');
     let mut item = json!({"id":c["Id"], "name":name, "state":c["State"]});
+    if let Some(project) = c["Labels"][PROJECT].as_str() {
+        item["project"] = json!(project);
+    }
     let status = text(&c["Status"]);
     let health = match text(&c["Health"]["Status"]) {
         "" | "none" if status.contains("(unhealthy)") => "unhealthy",
@@ -413,7 +416,7 @@ pub fn handle(op: &str, p: &Value) -> Result<Value> {
         "action" => action(id, text(&p["action"])),
         "config" | "recreate" => standalone::handle(op, p),
         "checkUpdates" | "updateContainer" => updates::handle(op, p),
-        "composeRead" | "composeApply" | "composeMigrate" => {
+        "recovery" | "composeRead" | "composeApply" | "composeMigrate" => {
             compose::handle(op, p, Path::new(ROOT))
         }
         _ => bail!("Opération Docker inconnue."),

@@ -584,8 +584,10 @@ impl Demo {
                     _ => bail!("Action du collecteur inconnue."),
                 }
                 if self.installed {
-                    Ok(json!({"installed":true,"active":true,"last":now-40000,
-                    "detail":"Collecte active · Un relevé par minute"}))
+                    Ok(
+                        json!({"installed":true,"active":true,"fresh":true,"last":now-40000,
+                    "detail":"Collecte active · Un relevé par minute"}),
+                    )
                 } else {
                     Ok(json!({"installed":false,"active":false,"detail":"Collecteur non installé"}))
                 }

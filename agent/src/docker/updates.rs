@@ -490,13 +490,18 @@ fn update(p: &Value) -> Result<Value> {
             let note = format!("Sauvegarde des données dans {}.", path.display());
             return result
                 .map(|v| json!(format!("{} {note}", text(&v))))
-                .map_err(|e| anyhow!("{e} {note}"));
+                .map_err(|e| {
+                    let message = format!("{e} {note}");
+                    e.context(message)
+                });
         }
         result
     })();
     // A later Compose "up" must not reintroduce a failed image. Only restore
     // the tag we actually moved and only if nobody has subsequently changed it.
-    if result.is_err()
+    if result
+        .as_ref()
+        .is_err_and(|e| !e.is::<deploy::RecoveryRequired>())
         && previous.as_deref() == Some(current)
         && digest(text(&image["Id"]))
         && tag_id(&reference).as_deref() == image["Id"].as_str()

@@ -12,6 +12,8 @@ use zeroize::Zeroize;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Credentials {
+    #[serde(default)]
+    name: String,
     host: String,
     port: String,
     user: String,
@@ -35,6 +37,7 @@ impl Drop for Credentials {
 impl Credentials {
     fn capture(f: &Login) -> Self {
         Self {
+            name: f.name.clone(),
             host: f.host.trim().into(),
             port: f.port.clone(),
             user: f.user.trim().into(),
@@ -58,6 +61,7 @@ impl Credentials {
 
     fn into_login(mut self) -> (Login, String) {
         let f = Login {
+            name: self.name.clone(),
             host: self.host.clone(),
             port: self.port.clone(),
             user: self.user.clone(),
@@ -123,7 +127,13 @@ mod tests {
     use super::*;
     #[test]
     fn encrypted_payload_restores_original_account_and_only_relevant_secrets() {
-        for mode in [Mode::Direct, Mode::Su, Mode::NoPassword, Mode::Sudo] {
+        for mode in [
+            Mode::Direct,
+            Mode::Observe,
+            Mode::Su,
+            Mode::NoPassword,
+            Mode::Sudo,
+        ] {
             for by_key in [true, false] {
                 let f = Login {
                     host: "192.168.20.1".into(),

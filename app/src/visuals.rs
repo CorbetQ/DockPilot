@@ -22,6 +22,9 @@ pub struct Theme {
     pub dark: bool,
 }
 impl Theme {
+    pub fn danger(self) -> Color32 {
+        if self.dark { rgb(0xff9aa9) } else { RED }
+    }
     pub fn new(dark: bool) -> Self {
         let col = |l, d| rgb(if dark { d } else { l });
         Self {
@@ -30,12 +33,12 @@ impl Theme {
             panel_bg: col(0xffffff, 0x171f31),
             text: col(0x14213d, 0xf2f6ff),
             body: col(0x34425d, 0xd4def0),
-            muted: col(0x6b7891, 0xa1b0c9),
+            muted: col(0x587093, 0xa1b0c9),
             line: col(0xe4e9f2, 0x2c374d),
             primary: col(0x245cea, 0x85adff),
             soft: col(0xecf2ff, 0x1d3563),
             hover: col(0xf4f7fc, 0x212d44),
-            green: col(0x038865, 0x5fe0b0),
+            green: col(0x007559, 0x5fe0b0),
         }
     }
     pub fn panel(self) -> Frame {
@@ -423,6 +426,7 @@ impl Pilot {
         let w=a.width();let f=&mut self.form;
         ui.painter().circle_filled(at(a,5.,12.),4.,GREEN);
         label(ui,at(a,18.,12.),"CONNEXION SSH",11.,t.primary,true);
+        if !f.loading && ui.put(box_at(a,w-122.,-4.,122.,33.),Button::new("Profils SSH")).clicked(){f.open_profiles();}
         label(ui,at(a,0.,54.),"Connectez votre serveur",27.,t.text,true);
 
         let mut login=false;
@@ -433,7 +437,8 @@ impl Pilot {
         field(&mut form,box_at(a,0.,122.,w-103.,68.),"Adresse IP",&mut f.host,"192.168.1.42",false,t);
         field(&mut form,box_at(a,w-88.,122.,88.,68.),"Port",&mut f.port,"22",false,t);
         field(&mut form,box_at(a,0.,205.,w,68.),if f.access==access::Mode::Direct {"Identifiant SSH"} else {"Compte standard"},&mut f.user,if f.access==access::Mode::Direct {"root"} else {"alex"},false,t);
-        if f.access!=access::Mode::Direct { f.access_button(&mut form,t,box_at(a,w-157.,195.,157.,28.)); }
+        if f.access==access::Mode::Observe && form.put(box_at(a,w-157.,195.,157.,28.),Button::new("Configurer la lecture")).clicked(){f.choose_access=true;}
+        if f.access.elevated() { f.access_button(&mut form,t,box_at(a,w-157.,195.,157.,28.)); }
         let tabs=box_at(a,0.,284.,w,46.);
         form.painter().rect(tabs,11,t.bg,(1.,t.line),StrokeKind::Inside);
         for (i,key) in [false,true].into_iter().enumerate(){
@@ -466,7 +471,7 @@ impl Pilot {
         centered(&form,demo.center(),"Explorer la démo   ›",13.,t.primary,true);
         if hit(&form,demo,"demo").clicked(){show_demo=true}
         label(ui,pos2(x,screen.bottom()-22.),concat!("DockPilot ", env!("DOCKPILOT_VERSION"), "  ·  Rust"),12.,t.muted,false);
-        right(ui,pos2(screen.right()-x,screen.bottom()-22.),"Auxiliaire Linux temporaire via SSH  ·  Le secret n’est jamais enregistré.",12.,t.muted,false);
+        right(ui,pos2(screen.right()-x,screen.bottom()-22.),if f.rotation.is_some() {"Réassociation en attente · Profils SSH pour annuler"}else if f.access==access::Mode::Observe {"Lecture seule · Compte dédié et agent de lecture préinstallé"} else {"Administration · Expiration après 15 minutes sans activité"},12.,t.muted,false);
         if f.help{
             let popup=Modal::new(Id::new("help_dialog")).frame(t.panel()).show(ctx,|ui|{
                 ui.set_width(470.);heading(ui,"Connexion au serveur");
@@ -487,4 +492,39 @@ impl Pilot {
         else if login{self.login()}
     });
     }
+}
+
+#[test]
+fn reading_palette_reaches_normal_text_contrast() {
+    fn luminance(c: Color32) -> f64 {
+        let [r, g, b] = c.to_array()[..3]
+            .try_into()
+            .map(|rgb: [u8; 3]| {
+                rgb.map(|channel| {
+                    let v = f64::from(channel) / 255.;
+                    if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                })
+            })
+            .unwrap();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    let test = |fg, bg| {
+        let (x, y) = (luminance(fg), luminance(bg));
+        let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+        assert!(ratio >= 4.5, "{fg:?} on {bg:?} has contrast {ratio:.2}");
+    };
+    for dark in [false, true] {
+        let t = Theme::new(dark);
+        for bg in [t.panel_bg, t.bg] {
+            for fg in [t.text, t.body, t.green, t.muted, t.danger(), t.primary] {
+                test(fg, bg);
+            }
+        }
+    }
+    test(WHITE, RED);
+    test(WHITE, BLUE);
 }

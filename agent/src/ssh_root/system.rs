@@ -313,6 +313,61 @@ impl Host for System {
         execute(SSHD, &args, 4).map(Policy).context(VALIDATION)
     }
 
+    fn schedule_lease(&self, token: u64) -> Result<()> {
+        const UNAVAILABLE: &str =
+            "Retrait automatique non garanti sur ce serveur. Aucune exception par mot de passe.";
+        const RUN: &str = "/usr/bin/systemd-run";
+        for binary in [RUN, "/usr/bin/stat", "/bin/sh", "/usr/bin/rm"] {
+            ensure!(trusted(Path::new(binary)), UNAVAILABLE);
+        }
+        let dir = fs::symlink_metadata("/run")?;
+        ensure!(
+            dir.is_dir() && dir.uid() == 0 && dir.mode() & 0o022 == 0,
+            UNAVAILABLE
+        );
+        ensure!(
+            execute("/usr/bin/stat", &["-f", "-c", "%T", "/run"], 3)?.trim() == "tmpfs",
+            UNAVAILABLE
+        );
+        let unit = format!("dockpilot-root-{token}");
+        let path = format!("/run/{unit}.conf");
+        // Arguments contain only a server-generated integer and one of the
+        // two fixed systemd units discovered above. A failed reload is retried.
+        let cleanup = format!(
+            "/usr/bin/rm -f -- {path} && {SSHD} -t -f {CONFIG} && exec {SYSTEMCTL} --no-ask-password reload {}",
+            self.unit
+        );
+        execute(
+            RUN,
+            &[
+                "--quiet",
+                "--collect",
+                "--no-ask-password",
+                &format!("--unit={unit}"),
+                "--on-active=15min",
+                "--timer-property=AccuracySec=1s",
+                "--property=Restart=on-failure",
+                "--property=RestartSec=30s",
+                "/bin/sh",
+                "-c",
+                &cleanup,
+            ],
+            8,
+        )
+        .context(UNAVAILABLE)?;
+        let timer = format!("{unit}.timer");
+        ensure!(
+            execute(SYSTEMCTL, &["is-active", &timer], 4)?.trim() == "active",
+            UNAVAILABLE
+        );
+        let mut grant = tempfile::NamedTempFile::new_in("/run")?;
+        use std::io::Write;
+        grant.write_all(b"PermitRootLogin yes\n")?;
+        grant.as_file().sync_all()?;
+        grant.persist_noclobber(path).context(UNAVAILABLE)?;
+        Ok(())
+    }
+
     fn reload(&self) -> Result<()> {
         ensure!(unit_pid(self.unit)? == self.pid, SERVICE);
         execute(

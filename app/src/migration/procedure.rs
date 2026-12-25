@@ -16,6 +16,10 @@ pub(super) struct Procedure {
     pub(super) repo: String,
     pub(super) sources: Vec<Source>,
     pub(super) warning: String,
+    #[serde(rename = "requestedTag")]
+    requested_tag: String,
+    #[serde(rename = "fetchedAt")]
+    fetched_at: Option<i64>,
 }
 
 fn repo_name(repo: &str) -> bool {
@@ -70,6 +74,68 @@ impl Source {
 }
 
 impl Procedure {
+    pub(super) fn reading_date(&self) -> Option<String> {
+        chrono::DateTime::from_timestamp(self.fetched_at?, 0)
+            .map(|date| date.format("%d/%m/%Y · %H:%M UTC").to_string())
+    }
+
+    /// The release tag must identify this exact stage. An upstream guide
+    /// on a floating branch is useful context but cannot verify the version.
+    pub(super) fn correspondence(&self, target: &str) -> Result<(), &'static str> {
+        if self.sources.is_empty() {
+            return Err("Aucune consigne officielle exploitable pour ce palier.");
+        }
+        let target = target.strip_prefix('v').unwrap_or(target);
+        let version = match (self.repo.as_str(), target.split_once('-')) {
+            ("nextcloud-releases/server", Some((v, "apache" | "fpm" | "fpm-alpine")))
+            | ("dani-garcia/vaultwarden", Some((v, "alpine" | "debian")))
+            | ("grafana/grafana", Some((v, "ubuntu"))) => v,
+            _ => target,
+        };
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err("Version exacte de la documentation à confirmer.");
+        }
+        if !self.requested_tag.is_empty()
+            && self
+                .requested_tag
+                .strip_prefix('v')
+                .unwrap_or(&self.requested_tag)
+                != version
+        {
+            return Err("La version recherchée dans le dépôt ne correspond pas au palier choisi.");
+        }
+        let mut matched = false;
+        for src in &self.sources {
+            if !src.url.contains("/releases/tag/") {
+                continue;
+            }
+            if src.tag.strip_prefix('v').unwrap_or(&src.tag) == version
+                && (self.requested_tag.is_empty() || self.requested_tag == src.tag)
+            {
+                matched = true;
+            } else if !(self.repo == "immich-app/immich"
+                && version.starts_with("4.")
+                && src.tag == "v4.0.0")
+            {
+                return Err(
+                    "Une note de version vise un autre palier. Comparez les originaux avant de poursuivre.",
+                );
+            }
+        }
+        if !matched {
+            return Err("Les guides disponibles ne confirment pas la version exacte du palier.");
+        }
+        if !self.warning.is_empty() {
+            return Err("La version correspond, mais les consignes sont partielles ou ambiguës.");
+        }
+        if self.reading_date().is_none() {
+            return Err(
+                "La date de consultation est inconnue. Vérifiez que ces consignes restent valables.",
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn read(value: V) -> Self {
         let fallback = || {
             Self {
@@ -79,7 +145,7 @@ impl Procedure {
         };
         // The server also enforces a tighter 20 KiB / 320 line budget.
         // Leave the full manual allowance available, independent of imports.
-        if s(&value["warning"]).len() > 2048 {
+        if s(&value["warning"]).len() > 2048 || s(&value["requestedTag"]).len() > 128 {
             return fallback();
         }
         let Ok(parsed) = serde_json::from_value::<Self>(value) else {
