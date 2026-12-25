@@ -130,6 +130,12 @@ impl Default for Demo {
                 doc["services"][name] = json!({"image":image,"ports":[format!("{host}:{port}")],"restart":"unless-stopped"});
             }
         }
+        projects.get_mut("cloud").unwrap()["services"]["nextcloud"]["environment"] = json!({
+            "POSTGRES_HOST":"postgres", "TZ":"Europe/Paris",
+            "PHP_UPLOAD_LIMIT":"512M","POSTGRES_PASSWORD":"${DB_PASSWORD}"
+        });
+        projects.get_mut("cloud").unwrap()["services"]["postgres"]["environment"] =
+            json!(["POSTGRES_DB=cloud", "POSTGRES_PASSWORD=${DB_PASSWORD}"]);
         let files: BTreeMap<_, _> = projects
             .into_iter()
             .map(|(name, doc)| {
@@ -359,7 +365,7 @@ impl Demo {
                     })
                     .collect();
                 Ok(
-                    json!({"image":c["image"],"ports":mappings,"volumes":["data:/data:rw"],"environment":["TZ=Europe/Paris"],
+                    json!({"image":c["image"],"ports":mappings,"volumes":["data:/data:rw"],"environment":["TZ=Europe/Paris","WEB_LOG_LEVEL=info"],
                     "cpus":0,"memory":0,"restart":"unless-stopped"}),
                 )
             }

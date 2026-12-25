@@ -182,6 +182,20 @@ fn old_image() -> Value {
 }
 
 #[test]
+fn respects_reviewed_names_and_states_when_provided() {
+    let running = container(true, true);
+    let review = json!({"expectedName":"api","expectedState":"running"});
+    assert!(matches_review(&review, &running));
+    assert!(matches_review(&json!({}), &running));
+    assert!(!matches_review(&review, &container(true, false)));
+    assert!(!matches_review(
+        &json!({"expectedName":"old-api"}),
+        &running
+    ));
+    assert!(!matches_review(&json!({"expectedState":null}), &running));
+}
+
+#[test]
 fn preserves_custom_config_mount_modes_and_networks() -> Result<()> {
     let original = container(true, true);
     let new = deploy::replacement(&original, &old_image())?;
@@ -242,13 +256,17 @@ impl deploy::Runtime for Mock {
     fn inspect(&self, key: &str) -> Result<Value> {
         if key == id(1) {
             let mut c = self.before.clone();
-            if self
+            if let Some(rename) = self
                 .calls
                 .borrow()
                 .iter()
-                .any(|args| args[0] == "rename" && args[1] == key)
+                .rev()
+                .find(|args| args[0] == "rename" && args[1] == key)
             {
-                c["Name"] = json!("/api-backup");
+                c["Name"] = json!(format!("/{}", rename[2]));
+                if self.fault == "old_failed" && rename[2] == "api" {
+                    c["State"]["Running"] = json!(false);
+                }
             }
             if self.fault == "changed" {
                 c["HostConfig"]["Memory"] = json!(0);
@@ -273,7 +291,11 @@ impl deploy::Runtime for Mock {
         if self.fault == "ports" {
             new["Config"]["ExposedPorts"] = json!({"22/tcp":{}});
         }
-        if matches!(self.fault, "unhealthy" | "stuck") {
+        if self.fault == "wrong_arch" {
+            new["ImageManifestDescriptor"]["platform"] =
+                json!({"architecture":"amd64","os":"linux"});
+        }
+        if matches!(self.fault, "unhealthy" | "stuck" | "old_failed") {
             new["State"]["Health"]["Status"] = json!("unhealthy");
         }
         if self.fault == "restarting" {
@@ -281,7 +303,8 @@ impl deploy::Runtime for Mock {
         }
         Ok(new)
     }
-    fn create(&self, _name: &str, body: &Value) -> Result<String> {
+    fn create(&self, _name: &str, body: &Value, platform: &Platform) -> Result<String> {
+        assert_eq!(platform.selector(), "linux/arm64/v8");
         self.created.replace(body.clone());
         Ok(id(2))
     }
@@ -314,7 +337,14 @@ impl Mock {
             config: hash(2),
             manifest: hash(42),
         };
-        deploy::replace(self, &self.before, body, &target, &json!({"Id":hash(2)}))
+        deploy::replace(
+            self,
+            &self.before,
+            body,
+            &target,
+            &json!({"Id":hash(2)}),
+            &platform("arm64", "v8"),
+        )
     }
     fn called(&self, args: &[&str]) -> bool {
         self.calls.borrow().iter().any(|v| v.as_slice() == args)
@@ -386,7 +416,7 @@ fn stopped_standalone_stays_stopped_with_its_backup() -> Result<()> {
 
 #[test]
 fn refuses_stale_containers_new_tag_or_changed_volume_before_stopping() {
-    for fault in ["changed", "race", "volumes"] {
+    for fault in ["changed", "race", "volumes", "wrong_arch"] {
         let mock = Mock::new(true, true, fault);
         assert!(mock.run().is_err());
         assert!(!mock.called(&["stop", &id(1)]));
@@ -400,6 +430,14 @@ fn refuses_stale_containers_new_tag_or_changed_volume_before_stopping() {
 }
 
 #[test]
+fn failed_restoration_is_detected_even_after_successful_start_command() {
+    let mock = Mock::new(true, true, "old_failed");
+    let msg = mock.run().unwrap_err().to_string();
+    assert!(mock.called(&["start", &id(1)]));
+    assert!(msg.contains("contrôle de santé") && msg.contains("incomplète"));
+}
+
+#[test]
 fn startup_failure_restores_old_name_policy_and_state_without_deleting_volumes() {
     for fault in ["start", "unhealthy", "restarting"] {
         let mock = Mock::new(true, true, fault);
@@ -410,4 +448,217 @@ fn startup_failure_restores_old_name_policy_and_state_without_deleting_volumes()
         assert!(mock.called(&["start", &id(1)]));
         assert!(!mock.called(&["rm", &id(1)]));
     }
+}
+
+#[test]
+fn same_platform_and_tag_share_one_probe_per_batch_even_on_error() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let batch = registry::Batch::default();
+    let calls = AtomicUsize::new(0);
+    let primary = reference("alpine")?;
+    let alias = reference("index.docker.io/alpine:latest")?;
+    let fetch = || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Target {
+            config: hash(2),
+            manifest: hash(3),
+        })
+    };
+    thread::scope(|s| {
+        let jobs: Vec<_> = (0..8)
+            .map(|n| {
+                let (name, variant) = if n % 2 == 0 {
+                    (&primary, "v8")
+                } else {
+                    (&alias, "")
+                };
+                let batch = &batch;
+                s.spawn(move || batch.lookup(name, &platform("arm64", variant), fetch))
+            })
+            .collect();
+        for job in jobs {
+            assert_eq!(job.join().unwrap().unwrap().config, hash(2));
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let arm = platform("arm64", "v8");
+    batch
+        .lookup(&primary, &platform("amd64", ""), fetch)
+        .unwrap();
+    batch
+        .lookup(&reference("alpine:dev")?, &arm, fetch)
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let failed = || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        bail!("Indisponible")
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            batch
+                .lookup(&reference("alpine:edge")?, &arm, failed)
+                .unwrap_err(),
+            "Indisponible"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    registry::Batch::default()
+        .lookup(&primary, &arm, fetch)
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    Ok(())
+}
+
+#[test]
+fn buildx_fallback_resolves_only_the_matching_child_in_the_original_repo() -> Result<()> {
+    use registry::Probe;
+    let reference = reference("[2001:db8::1]:4000/team/app:1.0")?;
+    let mut calls = Vec::new();
+    let mut attestation = manifest("arm64", "", 7)["Descriptor"].clone();
+    attestation["annotations"]["vnd.docker.reference.type"] = json!("attestation-manifest");
+    let mut matched = manifest("arm64", "v8", 5)["Descriptor"].clone();
+    matched["urls"] = json!(["https://example.invalid/untrusted"]);
+    let target = registry::resolve(&reference, &platform("arm64", ""), |kind, name| {
+        calls.push((kind, name.to_owned()));
+        match calls.len() {
+            1 => bail!("CLI sans prise en charge OCI"),
+            2 => Ok(
+                json!({"manifests":[attestation, matched, manifest("amd64","",2)["Descriptor"]]}),
+            ),
+            3 => Ok(json!({"config":{"digest":hash(5)}})),
+            _ => panic!("Seul le manifeste de la plateforme active est nécessaire."),
+        }
+    })?;
+    assert_eq!(
+        calls,
+        vec![
+            (Probe::Manifest, reference.clone()),
+            (Probe::Buildx, reference),
+            (
+                Probe::Buildx,
+                format!("[2001:db8::1]:4000/team/app@{}", hash(25))
+            ),
+        ]
+    );
+    assert_eq!(
+        target,
+        Target {
+            config: hash(5),
+            manifest: hash(25)
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn index_never_follows_ambiguous_malformed_or_foreign_descriptors() {
+    let descriptor = &manifest("arm64", "v8", 6)["Descriptor"];
+    let arch = platform("arm64", "");
+    for list in [
+        json!([]),
+        json!([manifest("amd64", "", 8)["Descriptor"]]),
+        json!([descriptor, manifest("arm64", "", 5)["Descriptor"]]),
+        json!([{"platform":descriptor["platform"],"digest":"example.com/other:1"}]),
+        json!([{"platform":descriptor["platform"],"digest":hash(8),"artifactType":"other"}]),
+    ] {
+        let mut calls = 0;
+        let error = registry::resolve("registry.test/team/web:1", &arch, |_, _| {
+            calls += 1;
+            Ok(json!({"manifests":list}))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(!error.to_string().contains("example.com"));
+    }
+    for bad_child in [
+        json!({"manifests":[descriptor]}),
+        manifest("arm64", "v8", 9),
+        manifest("amd64", "", 6),
+        json!({"config":{"digest":"bad"}}),
+    ] {
+        assert!(
+            registry::resolve("registry.test/team/web:1", &arch, |_, name| {
+                if name.contains('@') {
+                    Ok(bad_child.clone())
+                } else {
+                    Ok(json!({"manifests":[descriptor]}))
+                }
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn respects_active_variant_and_explicit_descriptor_of_a_multi_platform_image() -> Result<()> {
+    let local =
+        json!({"Os":"linux","Architecture":"arm","RepoDigests":[format!("app@{}",hash(24))]});
+    let info =
+        json!({"Image":hash(1),"ImageManifestDescriptor":manifest("arm","v6",8)["Descriptor"]});
+    let active = Platform::active(&info, &local)?;
+    assert_eq!(active.selector(), "linux/arm/v6");
+    let t = select(
+        &json!([manifest("arm", "v6", 4), manifest("arm", "v7", 5)]),
+        &active,
+    )?;
+    assert!(!t.matches(&info, &local));
+    assert!(Platform::active(&info, &json!({"Os":"linux","Architecture":"amd64"})).is_err());
+    assert!(
+        Platform::active(
+            &info,
+            &json!({"Os":"linux","Architecture":"arm","Variant":"v7"})
+        )
+        .is_err()
+    );
+    assert!(Platform::new("arm64", "v8&foo=1").is_err());
+    assert!(
+        select(
+            &json!({"Descriptor":{"platform":{"os":"windows"}},"config":{"digest":hash(1)}}),
+            &active
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_errors_are_discarded_on_both_probes_and_on_child_failure() {
+    let source = "private.invalid/repo/service:1";
+    let arch = platform("arm64", "");
+    for fail_at_root in [true, false] {
+        let mut probes = vec![];
+        let error = registry::resolve(source, &arch, |probe, name| {
+            probes.push(probe);
+            if !fail_at_root && probe == registry::Probe::Buildx && name == source {
+                return Ok(json!({"manifests":[manifest("arm64","",3)["Descriptor"]]}));
+            }
+            bail!("https://user:token@private.invalid/secret {name}")
+        })
+        .unwrap_err();
+        let details = format!("{error:#}");
+        assert!(
+            !["user", "token", "private.invalid", "secret", source]
+                .iter()
+                .any(|entry| details.contains(entry))
+        );
+        assert_eq!(error.chain().count(), 1);
+        assert_eq!(probes.len(), if fail_at_root { 2 } else { 3 });
+    }
+}
+
+#[test]
+fn expired_batch_has_no_budget_for_an_additional_registry_probe() {
+    let error = registry::lookup(
+        "registry.invalid/app:1",
+        &platform("amd64", ""),
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("trop longue"));
+    assert!(
+        remaining(Instant::now() + Duration::from_secs(60), 26).is_ok_and(|seconds| seconds == 26)
+    );
+    assert!(
+        remaining(Instant::now() + Duration::from_secs(3), 26).is_ok_and(|seconds| seconds <= 3)
+    );
 }

@@ -102,6 +102,18 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
     visuals::style(&ctx, app.dark);
     if demo {
         app.state.demo = Some(Default::default());
+        if name.contains("compose") {
+            app.go(super::Page::Projects);
+            app.call("inventory", serde_json::json!({}));
+            app.process();
+            let project = super::arr(&app.state.inv["projects"])
+                .iter()
+                .find(|p| p["name"] == "cloud")
+                .unwrap()
+                .clone();
+            app.open_editor(Some(&project));
+            app.process();
+        }
         if name.contains("updates") {
             app.go(super::Page::Containers);
             app.state.updates.open = true;
@@ -193,6 +205,14 @@ fn snapshots() {
     capture("android-access.png", false, 390, 844);
     capture("android-access-methods.png", false, 390, 844);
     capture("desktop-updates.png", true, WIDTH, HEIGHT);
+}
+
+#[test]
+#[ignore = "Creates visual regression artifacts"]
+fn compose_snapshots() {
+    capture("android-compose.png", true, 390, 844);
+    capture("android-compose-small.png", true, 320, 640);
+    capture("desktop-compose.png", true, WIDTH, HEIGHT);
 }
 
 /// Exercise the actual egui hit targets, including the overlay on top of the table.

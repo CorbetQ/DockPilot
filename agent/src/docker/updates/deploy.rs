@@ -182,7 +182,7 @@ pub(super) fn check_network_users(info: &Value, containers: &Value) -> Result<()
 
 pub(super) trait Runtime {
     fn inspect(&self, id: &str) -> Result<Value>;
-    fn create(&self, name: &str, body: &Value) -> Result<String>;
+    fn create(&self, name: &str, body: &Value, platform: &Platform) -> Result<String>;
     fn run(&self, args: &[&str]) -> Result<()>;
     fn wait(&self) {
         thread::sleep(Duration::from_secs(1));
@@ -194,10 +194,15 @@ impl Runtime for Docker {
     fn inspect(&self, id: &str) -> Result<Value> {
         inspect_container(id, Instant::now() + Duration::from_secs(7))
     }
-    fn create(&self, name: &str, body: &Value) -> Result<String> {
+    fn create(&self, name: &str, body: &Value, platform: &Platform) -> Result<String> {
+        // Do not let a multi-platform tag default back to the host platform
+        // when replacing a container running under emulation.
         let response = engine(
             "POST",
-            &format!("/containers/create?name={name}"),
+            &format!(
+                "/containers/create?name={name}&platform={}",
+                platform.selector()
+            ),
             Some(body),
             30,
         )?;
@@ -241,6 +246,7 @@ pub(super) fn replace(
     mut body: Value,
     target: &Target,
     pulled: &Value,
+    platform: &Platform,
 ) -> Result<Value> {
     eligible(info)?;
     let cid = text(&info["Id"]);
@@ -263,7 +269,7 @@ pub(super) fn replace(
     }
     ensure!(same_container(info, &docker.inspect(cid)?), STALE);
     let next = docker
-        .create(&temp, &body)
+        .create(&temp, &body, platform)
         .context("Création impossible. Le conteneur initial est conservé.")?;
     ensure!(
         valid_id(&next) && next.len() == 64 && next != cid,
@@ -277,7 +283,9 @@ pub(super) fn replace(
         let candidate = docker.inspect(&next)?;
         // Refuse a registry race or a concurrent local retag before any downtime.
         ensure!(
-            candidate["Image"] == pulled["Id"] && target.matches(&candidate, pulled),
+            candidate["Image"] == pulled["Id"]
+                && target.matches(&candidate, pulled)
+                && platform.accepts(&candidate["ImageManifestDescriptor"]["platform"], true),
             STALE
         );
         ensure!(
@@ -292,18 +300,28 @@ pub(super) fn replace(
         ensure!(same_container(info, &docker.inspect(cid)?), STALE);
         if policy != "no" {
             changed_policy = true;
-            docker.run(&["update", "--restart=no", cid])?;
+            docker
+                .run(&["update", "--restart=no", cid])
+                .context("Impossible de suspendre le redémarrage automatique.")?;
         }
         if running {
             stopped = true;
-            docker.run(&["stop", cid])?;
+            docker
+                .run(&["stop", cid])
+                .context("Impossible d’arrêter le conteneur initial.")?;
         }
         renamed = true;
-        docker.run(&["rename", cid, &backup])?;
-        docker.run(&["rename", &next, name])?;
+        docker
+            .run(&["rename", cid, &backup])
+            .context("Impossible de renommer le conteneur initial.")?;
+        docker
+            .run(&["rename", &next, name])
+            .context("Le nom du service est indisponible.")?;
         if running {
             started = true;
-            docker.run(&["start", &next])?;
+            docker
+                .run(&["start", &next])
+                .context("Le nouveau conteneur n’a pas démarré.")?;
             healthy(docker, &next)?;
         }
         Ok(())
@@ -332,16 +350,26 @@ pub(super) fn replace(
         if stopped && removed {
             ok &= docker.run(&["start", cid]).is_ok();
         }
+        // A successful CLI exit is not proof that the old writer restarted.
+        // Verify identity and policy on the original ID before reporting recovery.
+        if ok && (changed_policy || stopped || renamed) {
+            ok = docker.inspect(cid).is_ok_and(|v| {
+                v["Id"] == info["Id"]
+                    && v["Image"] == info["Image"]
+                    && v["Name"] == info["Name"]
+                    && v["State"]["Running"] == info["State"]["Running"]
+                    && v["State"]["Restarting"] != true
+                    && restart_arg(&v).is_ok_and(|now| now == policy)
+            });
+        }
         ensure!(
             ok,
-            "Restauration incomplète. Vérifiez le conteneur initial et sa sauvegarde avant de le relancer."
+            "{failure} Restauration incomplète. Vérifiez le conteneur initial et sa sauvegarde avant de le relancer."
         );
         if !stopped && !renamed && !changed_policy {
             return Err(failure);
         }
-        bail!(
-            "Échec de la mise à jour. Conteneur initial restauré. Vérifiez les données des volumes."
-        );
+        bail!("{failure} Conteneur initial restauré. Vérifiez les données des volumes.");
     }
     let status = if running {
         "Service redémarré et vérifié."

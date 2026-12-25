@@ -724,9 +724,12 @@ impl Pilot {
                     );
                 }
             });
-            if *k == "environment" && !d.reveal {
-                ui.small("Valeurs masquées");
-                continue;
+            if *k == "environment" {
+                editor::variable_index(ui, &d.fields[i]);
+                if !d.reveal {
+                    ui.small("Valeurs masquées");
+                    continue;
+                }
             }
             let field = &mut d.fields[i];
             let response = if matches!(*k, "volumes" | "ports" | "environment") {

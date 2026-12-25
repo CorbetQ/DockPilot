@@ -381,6 +381,10 @@ impl Pilot {
             self.notify("Une opération est déjà en cours.", true);
             return;
         }
+        if op == "updateSelection" {
+            self.deploy_selection(p);
+            return;
+        }
         if op == "changeLogin" {
             self.logout("");
             return;

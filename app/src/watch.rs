@@ -113,13 +113,8 @@ async fn images(
             continue;
         }
         let inv = inventory.borrow_and_update().clone();
-        let ids = arr(&inv["containers"])
-            .iter()
-            .map(|c| s(&c["id"]))
-            .filter(|id| !id.is_empty())
-            .collect::<Vec<_>>();
         let mut rows = Vec::new();
-        for batch in ids.chunks(updates::BATCH_SIZE) {
+        for batch in updates::batches(arr(&inv["containers"]).iter()) {
             if stopped.load(Ordering::SeqCst) {
                 return;
             }

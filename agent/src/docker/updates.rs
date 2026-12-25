@@ -6,13 +6,13 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 
 mod deploy;
+mod registry;
 #[cfg(test)]
 mod tests;
 
 const SERVICE: &str = "com.docker.compose.service";
 const COMPOSE_IMAGE: &str = "com.docker.compose.image";
-const NO_REGISTRY: &str =
-    "Manifeste inaccessible. Vérifiez le tag, le réseau et la connexion Docker au registre.";
+const NO_REGISTRY: &str = "Manifeste inaccessible. Vérifiez le tag et le réseau. Pour un dépôt privé, vérifiez docker login avec le compte utilisé sur le serveur.";
 const STALE: &str = "L’image ou le conteneur a changé. Relancez la vérification.";
 
 fn digest(s: &str) -> bool {
@@ -82,11 +82,16 @@ struct Platform {
 }
 impl Platform {
     fn local(local: &Value) -> Result<Self> {
-        let arch = text(&local["Architecture"]);
-        let variant = text(&local["Variant"]);
         ensure!(
-            local["Os"] == "linux"
-                && !arch.is_empty()
+            local["Os"] == "linux",
+            "Seules les images Linux sont prises en charge."
+        );
+        Self::new(text(&local["Architecture"]), text(&local["Variant"]))
+    }
+
+    fn new(arch: &str, variant: &str) -> Result<Self> {
+        ensure!(
+            !arch.is_empty()
                 && [arch, variant]
                     .iter()
                     .all(|v| v.len() <= 32
@@ -99,20 +104,40 @@ impl Platform {
         })
     }
 
+    fn active(info: &Value, local: &Value) -> Result<Self> {
+        let mut platform = Self::local(local)?;
+        let descriptor = &info["ImageManifestDescriptor"]["platform"];
+        // Some Engine versions omit ARM variants from image inspection but
+        // expose the selected child descriptor on the container instead.
+        if platform.variant.is_empty() && !text(&descriptor["variant"]).is_empty() {
+            platform = Self::new(&platform.arch, text(&descriptor["variant"]))?;
+        }
+        ensure!(
+            platform.accepts(descriptor, true),
+            "La plateforme de l’image locale ne correspond pas à celle du conteneur. Vérifiez le paramètre platform du service."
+        );
+        Ok(platform)
+    }
+
+    fn normalized<'a>(&self, variant: &'a str) -> &'a str {
+        match (self.arch.as_str(), variant) {
+            ("arm64", "" | "v8" | "v8.0") | ("amd64", "" | "v1") | ("arm", "" | "v7") => "",
+            _ => variant,
+        }
+    }
+
     fn accepts(&self, platform: &Value, single: bool) -> bool {
-        if platform.is_null() || (single && text(&platform["architecture"]).is_empty()) {
+        if platform.is_null() {
             return single;
         }
         let variant = text(&platform["variant"]);
-        let normalized = |v: &str| match (self.arch.as_str(), v) {
-            ("arm64", "" | "v8" | "v8.0") => "v8".to_owned(),
-            ("amd64", "" | "v1") => "v1".to_owned(),
-            ("arm", "" | "v7") => "v7".to_owned(),
-            _ => v.to_owned(),
-        };
-        platform["os"] == "linux"
-            && platform["architecture"] == self.arch
-            && normalized(&self.variant) == normalized(variant)
+        let os = text(&platform["os"]);
+        let arch = text(&platform["architecture"]);
+        platform.is_object()
+            && (os == "linux" || (single && os.is_empty()))
+            && (arch == self.arch || (single && arch.is_empty()))
+            && ((single && variant.is_empty())
+                || self.normalized(&self.variant) == self.normalized(variant))
     }
 
     fn selector(&self) -> String {
@@ -124,7 +149,7 @@ impl Platform {
     }
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Target {
     config: String,
     manifest: String,
@@ -133,16 +158,25 @@ struct Target {
 impl Target {
     fn matches(&self, info: &Value, image: &Value) -> bool {
         // With the containerd store Image can denote an index instead of a config.
-        info["Image"] == self.config
-            || (!self.manifest.is_empty()
-                && (info["ImageManifestDescriptor"]["digest"] == self.manifest
-                    || image["Descriptor"]["digest"] == self.manifest
-                    || info["Image"] == self.manifest
-                    || items(&image["RepoDigests"]).iter().any(|d| {
-                        text(d)
-                            .split_once('@')
-                            .is_some_and(|(_, id)| id == self.manifest)
-                    })))
+        if info["Image"] == self.config {
+            return true;
+        }
+        if self.manifest.is_empty() {
+            return false;
+        }
+        // A multi-platform image can have digests for other architectures.
+        // The container's explicit descriptor wins over those aliases.
+        let active = text(&info["ImageManifestDescriptor"]["digest"]);
+        if !active.is_empty() {
+            return active == self.manifest;
+        }
+        image["Descriptor"]["digest"] == self.manifest
+            || info["Image"] == self.manifest
+            || items(&image["RepoDigests"]).iter().any(|d| {
+                text(d)
+                    .split_once('@')
+                    .is_some_and(|(_, id)| id == self.manifest)
+            })
     }
 }
 
@@ -153,11 +187,13 @@ fn select(manifest: &Value, platform: &Platform) -> Result<Target> {
         .unwrap_or_else(|| std::slice::from_ref(manifest));
     let mut selected = None;
     for entry in entries {
-        let descriptor = &entry["Descriptor"];
-        if !platform.accepts(&descriptor["platform"], !manifest.is_array()) {
+        let descriptor = entry.get("Descriptor").unwrap_or(entry);
+        if registry::artifact(descriptor)
+            || !platform.accepts(&descriptor["platform"], !manifest.is_array())
+        {
             continue;
         }
-        let config = ["SchemaV2Manifest", "OCIManifest"]
+        let config = ["SchemaV2Manifest", "OCIManifest", "OCIImageManifest"]
             .iter()
             .map(|&field| text(&entry[field]["config"]["digest"]))
             .chain(std::iter::once(text(&entry["config"]["digest"])))
@@ -175,7 +211,7 @@ fn select(manifest: &Value, platform: &Platform) -> Result<Target> {
         );
         selected = Some(target);
     }
-    selected.context("Aucun manifeste pour la plateforme du conteneur.")
+    selected.with_context(|| format!("Aucun manifeste pour {} sur ce tag.", platform.selector()))
 }
 
 fn remaining(until: Instant, cap: u64) -> Result<u64> {
@@ -188,19 +224,6 @@ fn remaining(until: Instant, cap: u64) -> Result<u64> {
         "Vérification trop longue. Réessayez ce conteneur seul."
     );
     Ok(seconds)
-}
-
-fn registry(reference: &str, platform: &Platform, until: Instant) -> Result<Target> {
-    let seconds = remaining(until, 26)?;
-    let mut cmd = command();
-    cmd.args(["manifest", "inspect", "--verbose"]);
-    // Docker Engine accepts HTTP for loopback registries. The manifest CLI
-    // needs an explicit flag. Never extend this exception to a DNS name or LAN.
-    if reference.starts_with("127.0.0.1:") || reference.starts_with("[::1]:") {
-        cmd.arg("--insecure");
-    }
-    let raw = execute(cmd.arg(reference), seconds).context(NO_REGISTRY)?;
-    select(&decode(raw.as_bytes()).context(NO_REGISTRY)?, platform)
 }
 
 fn local_image(id: &str, until: Instant) -> Result<Value> {
@@ -238,7 +261,7 @@ fn row(id: &str, image: &str, current: &str, status: &str, message: &str, target
     json!({"id":id,"image":image,"current":current,"status":status,"message":message,"target":target})
 }
 
-fn check(id: &str, until: Instant) -> Value {
+fn check(id: &str, until: Instant, batch: &registry::Batch) -> Value {
     let info = match inspect_container(id, until) {
         Ok(v) => v,
         Err(e) => return row(id, "", "", "error", &e.to_string(), ""),
@@ -247,17 +270,25 @@ fn check(id: &str, until: Instant) -> Value {
     let current = text(&info["Image"]);
     let result =
         |status: &str, msg: &str, target: &str| row(id, image, current, status, msg, target);
-    if digest(image) || image.split_once('@').is_some_and(|(_, hash)| digest(hash)) {
+    if digest(image)
+        || image
+            .split_once('@')
+            .is_some_and(|(path, hash)| digest(hash) && reference(path).is_ok())
+    {
         return result(
             "pinned",
             "Image figée par digest. Modifiez la référence pour changer de version.",
             "",
         );
     }
-    let reference = match reference(image).and_then(|r| deploy::eligible(&info).map(|_| r)) {
+    let reference = match reference(image) {
         Ok(r) => r,
-        Err(e) => return result("unsupported", &e.to_string(), ""),
+        // A malformed reference can contain a pasted URL with credentials.
+        Err(e) => return row(id, "", current, "unsupported", &e.to_string(), ""),
     };
+    if let Err(e) = deploy::eligible(&info) {
+        return result("unsupported", &e.to_string(), "");
+    }
     let local = match local_image(current, until) {
         Ok(v) => v,
         Err(e) => return result("error", &e.to_string(), ""),
@@ -269,19 +300,31 @@ fn check(id: &str, until: Instant) -> Value {
             "",
         );
     }
-    let target = match Platform::local(&local).and_then(|p| registry(&reference, &p, until)) {
+    let platform = match Platform::active(&info, &local) {
         Ok(v) => v,
         Err(e) => return result("error", &e.to_string(), ""),
     };
-    if target.matches(&info, &local) {
-        result("current", "Image à jour pour ce tag.", &target.config)
-    } else {
-        result(
-            "available",
-            "Une nouvelle image est disponible pour ce tag.",
-            &target.config,
-        )
-    }
+    let mut entry = match batch.lookup(&reference, &platform, || {
+        registry::lookup(&reference, &platform, until)
+    }) {
+        Ok(target) => {
+            let mut r = if target.matches(&info, &local) {
+                result("current", "Image à jour pour ce tag.", &target.config)
+            } else {
+                result(
+                    "available",
+                    "Une nouvelle image est disponible pour ce tag.",
+                    &target.config,
+                )
+            };
+            r["manifest"] = json!(target.manifest);
+            r
+        }
+        Err(msg) => result("error", &msg, ""),
+    };
+    entry["reference"] = json!(reference);
+    entry["platform"] = json!(platform.selector());
+    entry
 }
 
 fn check_many(p: &Value) -> Result<Value> {
@@ -293,12 +336,13 @@ fn check_many(p: &Value) -> Result<Value> {
         "Sélectionnez entre 1 et 64 conteneurs distincts."
     );
     let until = Instant::now() + Duration::from_secs(82);
+    let batch = &registry::Batch::default();
     let mut results = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(4) {
         thread::scope(|s| {
             let jobs: Vec<_> = chunk
                 .iter()
-                .map(|id| s.spawn(move || check(text(id), until)))
+                .map(|id| s.spawn(move || check(text(id), until, batch)))
                 .collect();
             for (id, job) in chunk.iter().zip(jobs) {
                 results.push(job.join().unwrap_or_else(|_| {
@@ -320,6 +364,15 @@ fn tag_id(reference: &str) -> Option<String> {
     .filter(|s| digest(s))
 }
 
+// A service queued behind another update may have been renamed or stopped
+// since its review. Older clients only confirmed the current image ID.
+fn matches_review(p: &Value, info: &Value) -> bool {
+    p.get("expectedName")
+        .is_none_or(|v| v == text(&info["Name"]).trim_start_matches('/'))
+        && p.get("expectedState")
+            .is_none_or(|v| v == text(&info["State"]["Status"]))
+}
+
 fn update(p: &Value) -> Result<Value> {
     let (id, current, expected) = (text(&p["id"]), text(&p["current"]), text(&p["target"]));
     ensure!(
@@ -337,7 +390,7 @@ fn update(p: &Value) -> Result<Value> {
     let key = format!("dockpilot-update-{cid}");
     let _lock = UnixListener::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
         .context("Une autre mise à jour est déjà en cours pour ce conteneur.")?;
-    ensure!(info["Image"] == current, STALE);
+    ensure!(info["Image"] == current && matches_review(p, &info), STALE);
     deploy::eligible(&info)?;
     deploy::check_network_users(&info, &engine("GET", "/containers/json?all=1", None, 8)?)?;
     let reference = reference(text(&info["Config"]["Image"]))?;
@@ -349,8 +402,8 @@ fn update(p: &Value) -> Result<Value> {
         from_repository(&old, &reference),
         "Aucun digest local ne correspond à ce dépôt."
     );
-    let platform = Platform::local(&old)?;
-    let target = registry(&reference, &platform, until)?;
+    let platform = Platform::active(&info, &old)?;
+    let target = registry::lookup(&reference, &platform, until)?;
     ensure!(
         expected == target.config && !target.matches(&info, &old),
         STALE
@@ -363,21 +416,30 @@ fn update(p: &Value) -> Result<Value> {
         300,
     )
     .context("Téléchargement impossible. Vérifiez le registre et les identifiants Docker.")?;
-    let pulled = decode(execute(command().args(["image", "inspect", &reference]), 10)?.as_bytes())?;
+    let pulled = execute(command().args(["image", "inspect", &reference]), 10)
+        .and_then(|raw| decode(raw.as_bytes()))
+        .context(
+            "Image téléchargée illisible. Le conteneur est inchangé. Vérifiez le tag local.",
+        )?;
     let image = &pulled[0];
-    ensure!(
-        digest(text(&image["Id"]))
-            && platform.arch == image["Architecture"]
-            && image["Os"] == "linux",
-        STALE
-    );
-    let result = engine("GET", "/containers/json?all=1", None, 8)
-        .and_then(|list| deploy::check_network_users(&info, &list))
-        .and_then(|_| deploy::replace(&deploy::Docker, &info, body, &target, image));
+    let result = (|| {
+        ensure!(digest(text(&image["Id"])), STALE);
+        let actual = Platform::local(image)?;
+        ensure!(
+            platform.arch == actual.arch
+                && (actual.variant.is_empty()
+                    || platform.normalized(&platform.variant)
+                        == actual.normalized(&actual.variant)),
+            "La plateforme téléchargée diffère de celle du conteneur."
+        );
+        deploy::check_network_users(&info, &engine("GET", "/containers/json?all=1", None, 8)?)?;
+        deploy::replace(&deploy::Docker, &info, body, &target, image, &platform)
+    })();
     // A later Compose "up" must not reintroduce a failed image. Only restore
     // the tag we actually moved and only if nobody has subsequently changed it.
     if result.is_err()
         && previous.as_deref() == Some(current)
+        && digest(text(&image["Id"]))
         && tag_id(&reference).as_deref() == image["Id"].as_str()
         && execute(command().args(["image", "tag", current, &reference]), 10).is_err()
     {

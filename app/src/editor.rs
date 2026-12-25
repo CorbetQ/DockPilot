@@ -1,3 +1,8 @@
+mod assistant;
+mod guide;
+mod params;
+mod source;
+
 use super::visuals::Theme;
 use super::*;
 use egui_extras::syntax_highlighting::{CodeTheme, highlight};
@@ -26,6 +31,10 @@ pub(super) struct Editor {
     contents: Vec<String>,
     index: usize,
     yaml: bool,
+    jump_line: Option<usize>,
+    guided: bool,
+    guide: guide::Guide,
+    simple: bool,
     issue: String,
     service: String,
     services: Vec<String>,
@@ -35,6 +44,30 @@ pub(super) struct Editor {
     adding: bool,
     new_service: String,
     phone_size: Vec2,
+}
+
+/// Also explain variables on individual containers without revealing values.
+pub(super) fn variable_index(ui: &mut Ui, lines: &str) {
+    if lines.is_empty() {
+        return;
+    }
+    ui.collapsing("IA locale · Comprendre les variables", |ui| {
+        ui.small("Seuls les noms sont analysés sur cet appareil.");
+        for line in lines.lines().take(256) {
+            let name = line.split_once('=').map_or(line, |(name, _)| name);
+            if !params::env_name(name) {
+                continue;
+            }
+            let hint = assistant::describe(&["environment", name]);
+            ui.separator();
+            ui.label(RichText::new(hint.title).font(font(14., true)));
+            ui.monospace(name);
+            ui.small(hint.help);
+            if hint.inferred {
+                ui.small("Suggestion locale à vérifier");
+            }
+        }
+    });
 }
 
 fn names(input: &V) -> Vec<String> {
@@ -112,6 +145,10 @@ impl Editor {
             contents: vec![],
             index: 0,
             yaml: false,
+            jump_line: None,
+            guided: true,
+            guide: guide::Guide::default(),
+            simple: false,
             issue: String::new(),
             service: String::new(),
             services: vec![],
@@ -141,6 +178,9 @@ impl Editor {
     }
 
     fn dirty(&self) -> bool {
+        if self.guide.modified(self.parsed.as_ref()) {
+            return true;
+        }
         if self.fresh {
             !self.name.is_empty() || self.contents[0] != EXAMPLE
         } else {
@@ -149,6 +189,8 @@ impl Editor {
     }
 
     fn refresh(&mut self) {
+        self.guide.invalidate();
+        self.simple = false;
         self.issue.clear();
         self.parsed = None;
         self.services.clear();
@@ -159,27 +201,24 @@ impl Editor {
             Ok(doc) => doc,
             Err(e) => {
                 self.issue = format!(
-                    "YAML invalide, ligne {}.",
-                    e.location().map_or(1, |p| p.line())
+                    "YAML invalide, ligne {}, colonne {}. Vérifiez le retrait, les guillemets et les clés en double.",
+                    e.location().map_or(1, |p| p.line()),
+                    e.location().map_or(1, |p| p.column())
                 );
                 return;
             }
         };
-        // A structural YAML round-trip cannot retain comments, aliases or tags.
-        // Leave these documents intact for the source editor.
-        if source.contains('#')
-            || source
-                .split_whitespace()
-                .any(|w| w.starts_with(['&', '*', '!']) || w == "<<:")
-        {
-            return;
-        }
+        // A round trip in the quick form would strip comments, tags and
+        // anchors. The guided editor changes only verified spans instead.
+        self.simple = !source.contains(['#', '&', '*', '!']) && !source.contains("<<:");
         let Some(services) = doc.get("services").and_then(Yaml::as_mapping) else {
+            self.service.clear();
+            self.parsed = Some(doc);
             return;
         };
         self.services = services
             .keys()
-            .filter_map(|k| k.as_str().map(String::from))
+            .filter_map(|k| k.as_str().filter(|name| *name != "<<").map(String::from))
             .collect();
         if !self.services.contains(&self.service) {
             self.service = self.services.first().cloned().unwrap_or_default();
@@ -189,6 +228,12 @@ impl Editor {
     }
 
     fn choose_service(&mut self) {
+        self.guide.invalidate();
+        if !self.simple {
+            self.fields = None;
+            self.reveal = false;
+            return;
+        }
         self.reveal = false;
         self.fields = self
             .parsed
@@ -197,6 +242,10 @@ impl Editor {
     }
 
     fn write_doc(&mut self) {
+        if !self.simple {
+            return;
+        }
+        self.guide.manual();
         if let Some(doc) = &self.parsed {
             match serde_yaml::to_string(doc) {
                 Ok(s) => {
@@ -246,14 +295,30 @@ impl Editor {
             self.issue = "Choisissez un nom de service unique, sans espaces.".into();
             return;
         }
-        if let Some(doc) = &mut self.parsed {
-            doc["services"][name]["image"] = Yaml::String("nginx:alpine".into());
-            self.service = name.into();
-            self.new_service.clear();
-            self.adding = false;
-            self.write_doc();
-            self.refresh();
-        }
+        let Some(doc) = &self.parsed else {
+            return;
+        };
+        let input = &self.contents[self.index];
+        let mut service = serde_yaml::Mapping::new();
+        service.insert("image".into(), "nginx:alpine".into());
+        let next = source::Source::read(input).and_then(|src| {
+            src.insert(
+                input,
+                doc,
+                &["services".into()],
+                Some(name),
+                Yaml::Mapping(service),
+            )
+        });
+        let Some(next) = next else {
+            self.issue = "Ajoutez le service dans la section services du YAML.".into();
+            return;
+        };
+        self.service = name.into();
+        self.guide.reset();
+        self.new_service.clear();
+        self.adding = false;
+        self.guided_change(next);
     }
 
     fn changes(&self) -> (String, String) {
@@ -343,7 +408,7 @@ impl Editor {
             }
         }
         let Some(fields) = &mut self.fields else {
-            ui.colored_label(t.muted,"Pour préserver les commentaires et les options avancées, modifiez directement le YAML.");
+            ui.colored_label(t.muted,"Ce fichier utilise des options avancées. Passez en mode Guidé pour modifier ses paramètres sans perdre les commentaires.");
             if btn(ui, "Ouvrir en YAML") {
                 self.yaml = true;
             }
@@ -454,6 +519,19 @@ impl Editor {
         };
         let source = &mut self.contents[self.index];
         let use_color = source.len() <= 256 * 1024;
+        let jump = self.jump_line.take().and_then(|line| {
+            let mut rows = source.split_inclusive('\n');
+            let first = rows
+                .by_ref()
+                .take(line.saturating_sub(1))
+                .map(|r| r.chars().count())
+                .sum::<usize>();
+            let last = first + rows.next()?.trim_end().chars().count();
+            Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(first),
+                egui::text::CCursor::new(last),
+            ))
+        });
         let mut editor = TextEdit::multiline(source)
             .code_editor()
             .margin(Margin::symmetric(10, 8))
@@ -463,12 +541,24 @@ impl Editor {
         if use_color {
             editor = editor.layouter(&mut layout);
         }
-        let changed = if phone {
+        let changed = if let Some(selection) = jump {
+            let mut output = editor.show(ui);
+            let caret = output
+                .galley
+                .pos_from_cursor(selection.secondary)
+                .translate(output.galley_pos.to_vec2());
+            output.state.cursor.set_char_range(Some(selection));
+            output.state.store(ui.ctx(), output.response.id);
+            output.response.request_focus();
+            ui.scroll_to_rect(caret.expand(14.), Some(Align::Center));
+            output.response.changed()
+        } else if phone {
             phone_edit(ui, editor, self.phone_size)
         } else {
             ui.add(editor).changed()
         };
         if changed {
+            self.guide.manual();
             self.refresh();
         }
     }
@@ -514,7 +604,7 @@ impl Editor {
         let Some(fields) = self.fields.as_mut() else {
             ui.colored_label(
                 t.muted,
-                "Utilisez le YAML pour préserver les commentaires et les options avancées.",
+                "Passez en mode Guidé pour préserver les commentaires et les options avancées.",
             );
             if btn(ui, "Ouvrir en YAML") {
                 self.yaml = true;
@@ -575,6 +665,38 @@ impl Editor {
         }
     }
 
+    fn modes(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(!self.guide.editing(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
+                let previous = (self.yaml, self.guided);
+                if ui
+                    .selectable_label(!self.yaml && self.guided, "Guidé")
+                    .clicked()
+                {
+                    self.yaml = false;
+                    self.guided = true;
+                }
+                if ui
+                    .selectable_label(!self.yaml && !self.guided, "Rapide")
+                    .clicked()
+                {
+                    self.yaml = false;
+                    self.guided = false;
+                }
+                if ui.selectable_label(self.yaml, "YAML").clicked() {
+                    self.yaml = true;
+                }
+                if previous != (self.yaml, self.guided) {
+                    self.adding = false;
+                    self.reveal = false;
+                    self.guide.reset();
+                    self.refresh();
+                }
+            });
+        });
+    }
+
     fn phone_ui(&mut self, ui: &mut Ui, t: Theme, state: &Session) -> (bool, Option<Op>) {
         let size = ui.ctx().content_rect().size();
         ui.set_width((size.x - 44.).clamp(160., 680.));
@@ -589,20 +711,32 @@ impl Editor {
         // Keep only the action bar fixed. Everything else, including long paths
         // and the YAML editor, scrolls in the same viewport above the keyboard.
         let body = ScrollArea::vertical()
-            .id_salt((self.token, "compose-body"))
+            .id_salt((
+                self.token,
+                "compose-body",
+                self.guide.editing(),
+                self.yaml,
+                self.guided,
+            ))
             .animated(self.phone_size == size)
             .max_height((size.y - 102.).clamp(28., 840.))
             .min_scrolled_height(20.)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                heading(
-                    ui,
-                    if self.fresh {
-                        "Nouveau projet Compose"
-                    } else {
-                        &self.name
-                    },
-                );
+                if self.fresh {
+                    heading(ui, "Nouveau projet Compose");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        heading(ui, &self.name);
+                        if !self.contents.is_empty()
+                            && !self.dirty()
+                            && !self.guide.editing()
+                            && btn(ui, "Vérifier les images")
+                        {
+                            action = Some("checkProject");
+                        }
+                    });
+                }
                 if self.contents.is_empty() {
                     if state.pending.contains_key("composeRead") {
                         ui.horizontal(|ui| {
@@ -646,7 +780,13 @@ impl Editor {
                 } else {
                     if self.files.len() > 1 {
                         ui.label("Fichier Compose");
-                        if phone_picker(ui, "source-file", &self.files, &mut self.index) {
+                        if ui
+                            .add_enabled_ui(!self.guide.editing(), |ui| {
+                                phone_picker(ui, "source-file", &self.files, &mut self.index)
+                            })
+                            .inner
+                        {
+                            self.guide.reset();
                             self.refresh();
                         }
                     }
@@ -657,10 +797,7 @@ impl Editor {
                             .color(t.muted),
                     );
                 }
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.yaml, false, "Formulaire");
-                    ui.selectable_value(&mut self.yaml, true, "YAML");
-                });
+                self.modes(ui);
                 if self.dirty() {
                     ui.colored_label(t.muted, "Modifications non déployées");
                 }
@@ -668,14 +805,16 @@ impl Editor {
                 ui.push_id((self.token, self.index), |ui| {
                     if self.yaml {
                         self.source_ui(ui, t);
+                    } else if self.guided {
+                        self.guided_ui(ui, t, true);
                     } else {
                         self.phone_form(ui, t);
                     }
                 });
-                if !self.fresh {
+                if !self.fresh && !self.guide.editing() {
                     ui.separator();
                     ui.collapsing("Maintenance du projet", |ui| {
-                        if btn(ui, "Actualiser les images") {
+                        if btn(ui, "Tout actualiser et déployer") {
                             action = Some("update");
                         }
                         let dirty = self.dirty();
@@ -713,7 +852,8 @@ impl Editor {
             });
         } else {
             ui.columns(3, |cols| {
-                let valid = project_name(&self.name) && self.issue.is_empty();
+                let valid =
+                    project_name(&self.name) && self.issue.is_empty() && !self.guide.editing();
                 for (i, title) in ["Annuler", "Valider", "Déployer"].into_iter().enumerate() {
                     let mut button = Button::new(title);
                     if i == 2 {
@@ -830,8 +970,8 @@ impl Pilot {
                 "La version précédente des fichiers Compose sera déployée. Les données des volumes ne seront pas restaurées.",
             ),
             "update" => (
-                "Actualiser",
-                "Les images seront téléchargées avant le déploiement. La recréation de services peut interrompre leurs connexions.",
+                "Tout actualiser et déployer",
+                "Docker Compose appliquera aussi vos modifications, téléchargera les images du projet puis relancera les services concernés. Des connexions peuvent être interrompues. Sauvegardez vos volumes avant de continuer.",
             ),
             _ => (
                 "Déployer",
@@ -872,7 +1012,7 @@ impl Pilot {
         let mut cancel = false;
         let mut action = None;
         let blocked = self.busy() || self.state.confirm.is_some();
-        let phone = ctx.content_rect().width() < 900.0;
+        let phone = ctx.content_rect().width() < 900.0 || ctx.content_rect().height() < 650.;
         let modal = Modal::new(Id::new("compose-editor"))
             .frame(if phone {
                 t.panel().inner_margin(12)
@@ -928,23 +1068,33 @@ impl Pilot {
                         ));
                     } else if e.files.len() > 1 {
                         let prev = e.index;
-                        ComboBox::from_id_salt("source-file")
-                            .width(685.)
-                            .selected_text(&e.files[e.index])
-                            .show_ui(ui, |ui| {
-                                for (i, file) in e.files.iter().enumerate() {
-                                    ui.selectable_value(&mut e.index, i, file);
-                                }
-                            });
+                        ui.add_enabled_ui(!e.guide.editing(), |ui| {
+                            ComboBox::from_id_salt("source-file")
+                                .width(685.)
+                                .truncate()
+                                .selected_text(&e.files[e.index])
+                                .show_ui(ui, |ui| {
+                                    for (i, file) in e.files.iter().enumerate() {
+                                        ui.selectable_value(&mut e.index, i, file);
+                                    }
+                                });
+                        });
                         if prev != e.index {
+                            e.guide.reset();
                             e.refresh();
                         }
                     } else {
                         ui.monospace(&e.files[0]);
                     }
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut e.yaml, false, "Formulaire");
-                        ui.selectable_value(&mut e.yaml, true, "YAML");
+                    ui.horizontal_wrapped(|ui| {
+                        e.modes(ui);
+                        if !e.fresh
+                            && !e.dirty()
+                            && !e.guide.editing()
+                            && btn(ui, "Vérifier les images")
+                        {
+                            action = Some("checkProject");
+                        }
                         if e.dirty() {
                             ui.colored_label(t.muted, "Modifications non déployées");
                         }
@@ -952,22 +1102,24 @@ impl Pilot {
                     ui.separator();
                     ui.push_id((e.token, e.index), |ui| {
                         ScrollArea::vertical()
-                            .id_salt(e.yaml)
+                            .id_salt((e.yaml, e.guided, e.guide.editing()))
                             .max_height((ctx.content_rect().height() - 332.).clamp(240., 520.))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 if e.yaml {
                                     e.source_ui(ui, t);
+                                } else if e.guided {
+                                    e.guided_ui(ui, t, false);
                                 } else {
                                     e.form_ui(ui, t);
                                 }
                             });
                     });
-                    if !e.fresh {
+                    if !e.fresh && !e.guide.editing() {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.colored_label(t.muted, "Maintenance");
-                            if btn(ui, "Actualiser les images") {
+                            if btn(ui, "Tout actualiser et déployer") {
                                 action = Some("update");
                             }
                             ui.add_enabled_ui(!e.dirty(), |ui| {
@@ -996,14 +1148,17 @@ impl Pilot {
                             ui.label("Opération en cours…");
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_enabled_ui(project_name(&e.name) && e.issue.is_empty(), |ui| {
-                                if primary(ui, "Déployer") {
-                                    action = Some("deploy");
-                                }
-                                if btn(ui, "Valider") {
-                                    action = Some("validate");
-                                }
-                            });
+                            ui.add_enabled_ui(
+                                project_name(&e.name) && e.issue.is_empty() && !e.guide.editing(),
+                                |ui| {
+                                    if primary(ui, "Déployer") {
+                                        action = Some("deploy");
+                                    }
+                                    if btn(ui, "Valider") {
+                                        action = Some("validate");
+                                    }
+                                },
+                            );
                         });
                     });
                 });
@@ -1022,7 +1177,13 @@ impl Pilot {
                 self.state.pending.remove("composeRead");
                 return;
             }
-        } else if let Some(action) = action {
+        } else if action == Some("checkProject") && !e.dirty() && !e.fresh {
+            self.go(Page::Containers);
+            self.project_updates(&e.name);
+            return;
+        } else if let Some(action) = action
+            && !e.guide.editing()
+        {
             self.compose_action(&mut e, action);
         }
         self.state.editor = Some(e);
@@ -1057,10 +1218,10 @@ mod tests {
         assert!(!e.issue.is_empty());
         e.new_service = "gateway".into();
         e.add_service();
-        assert_eq!(e.services, ["web", "gateway"]);
+        assert_eq!(e.services, ["gateway", "web"]);
         e.contents[0].push_str("# source comment\n");
         e.refresh();
-        assert!(e.parsed.is_none() && e.fields.is_none());
+        assert!(e.parsed.is_some() && e.fields.is_none() && !e.simple);
         assert!(project_name("media-lab_2") && !project_name("../media"));
     }
 
