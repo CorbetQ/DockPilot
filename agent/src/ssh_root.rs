@@ -139,6 +139,16 @@ struct Config {
     owner: u32,
 }
 
+// flock follows the open file description, which can briefly outlive this
+// operation in another thread's forked subprocess. Unlock before closing our
+// descriptor so an immediately following operation can reacquire the lock.
+struct ConfigLock(File);
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 impl Config {
     fn snippets(&self) -> PathBuf {
         self.dir.join("sshd_config.d")
@@ -147,7 +157,7 @@ impl Config {
         self.snippets().join(MANAGED)
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<ConfigLock> {
         for path in [&self.dir, &self.snippets()] {
             let meta = path.symlink_metadata().context(UNSAFE)?;
             ensure!(
@@ -160,7 +170,7 @@ impl Config {
         }
         let dir = File::open(self.snippets())?;
         FileExt::try_lock_exclusive(&dir).context("Une opération OpenSSH est déjà en cours.")?;
-        Ok(dir)
+        Ok(ConfigLock(dir))
     }
 
     fn read(&self, path: &Path) -> Result<String> {
@@ -517,7 +527,7 @@ fn manage(
     let backup = config.switch(before.rule, next)?;
     let mut attempted = false;
     let change = (|| {
-        dir.sync_all()?;
+        dir.0.sync_all()?;
         let after = State::read(config, host, peer)?;
         ensure!(after.base == before.base && after.rule == next, STALE);
         let now = Probes::read(host, peer, target)?;
@@ -552,7 +562,7 @@ fn manage(
             } else {
                 fs::remove_file(config.path())?;
             }
-            dir.sync_all()?;
+            dir.0.sync_all()?;
             ensure!(
                 config.rule()? == before.rule && config.base_hash()? == before.base,
                 STALE

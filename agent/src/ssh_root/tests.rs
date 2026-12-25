@@ -118,6 +118,21 @@ impl Host for Fixture<'_> {
 }
 
 #[test]
+fn config_lock_ends_with_the_operation_even_when_the_fd_is_duplicated() -> Result<()> {
+    let (_temp, config) = temp()?;
+    let guard = config.lock()?;
+    // A concurrent fork keeps a copy of the open file description until exec.
+    let inherited = guard.0.try_clone()?;
+    assert!(config.lock().is_err());
+    drop(guard);
+    let next = config.lock()?;
+    drop(inherited);
+    assert!(config.lock().is_err());
+    drop(next);
+    Ok(())
+}
+
+#[test]
 fn reversible_single_address_and_unchanged_files() -> Result<()> {
     for password in [true, false] {
         let (_temp, config) = temp()?;
@@ -200,7 +215,13 @@ fn rejects_other_effective_changes_and_rolls_back_reload_both_ways() -> Result<(
         "reload",
     ] {
         h.fail.set(fault);
-        assert!(apply(&c, &h, &s, true).is_err(), "{fault}");
+        let error = apply(&c, &h, &s, true).expect_err(fault);
+        let expected = match fault {
+            "validation" => "invalid",
+            "reload" => "reload",
+            _ => OTHER,
+        };
+        assert_eq!(error.to_string(), expected, "{fault}");
         assert!(!c.path().exists());
     }
     assert_eq!(h.reloads.get(), 2);
