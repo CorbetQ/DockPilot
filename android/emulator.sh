@@ -54,6 +54,7 @@ adb shell svc power stayon true
 adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
+adb shell wm dismiss-keyguard
 if [[ "${1:-}" == --upgrade ]]; then
   if [[ -s "$RUNNER_TEMP/previous.apk" ]]; then
     timeout 60 adb install "$RUNNER_TEMP/previous.apk"
@@ -66,14 +67,18 @@ if [[ "${1:-}" == --upgrade ]]; then
     timeout 60 adb install "$apk"
   fi
   timeout 60 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
-  sleep 12
+  timeout 115 bash -c '
+    until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
+      if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi
+      sleep 2
+    done'
+  sleep 5
   adb shell pidof com.corbetq.dockpilot
   adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'
   exit 0
 fi
 timeout 60 adb install test.apk
 adb shell pm grant com.corbetq.dockpilot android.permission.POST_NOTIFICATIONS
-adb shell wm dismiss-keyguard
 adb logcat -c
 timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
 # A translated ARM64 first launch can outlast the system's am start -W timeout.

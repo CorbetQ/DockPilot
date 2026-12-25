@@ -1,6 +1,6 @@
-# DockPilot 2.7.0-dev.1 pour Windows et Android ARM64
+# DockPilot 2.7.0 pour Windows et Android ARM64
 
-Cette version de développement intègre les corrections de l’audit de la v2.6.0. Les liens de téléchargement pointent vers les versions publiées.
+Cette version intègre les corrections de l’audit de la v2.6.0. Les profils existants restent utilisables. Sur une installation neuve, le mode **Lecture** nécessite un [compte dédié](docs/lecture-seule.md). Pour administrer le serveur, utilisez **Direct** ou **Standard puis root**. La [veille autonome](docs/veille.md) et la [restauration d’essai](docs/restauration.md) se configurent depuis les paramètres.
 
 DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Démo** sur Android ou **Explorer la démo** sur PC permet de découvrir les commandes sans serveur.
 
@@ -19,13 +19,13 @@ Pour une compilation de `main`, ouvrez [GitHub Actions](https://github.com/Corbe
 
 ### Vérification avec PowerShell
 
-Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. L’exemple utilise la référence de finalisation de la v2.6.0. Pour les autres versions, utilisez le workflow et la référence indiqués dans les notes de publication. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
+Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. L’exemple utilise la référence de finalisation de la v2.7.0. Pour les autres versions, utilisez le workflow et la référence indiqués dans les notes de publication. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$ref = 'refs/heads/release/v2.6.0'
+$ref = 'refs/heads/release/v2.7.0'
 $repo = 'CorbetQ/DockPilot'
-$workflow = "$repo/.github/workflows/release-v260.yml"
+$workflow = "$repo/.github/workflows/release-v270.yml"
 $zip = 'DockPilot-Windows-ARM64.zip'
 $sums = @(Get-Content -LiteralPath .\SHA256SUMS.txt)
 function Test-DockPilotProvenance([string]$Path) {

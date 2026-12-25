@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot"
-version = "2.7.0-dev.1"
+version = "2.7.0"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot-agent"
-version = "2.7.0-dev.1"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "fs2",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "dockpilot-android-bridge"
-version = "2.7.0-dev.1"
+version = "2.7.0"
 dependencies = [
  "ristretto_classfile",
 ]

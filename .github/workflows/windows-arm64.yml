@@ -30,8 +30,11 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" =~ ^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
           fi
-          cargo install cargo-audit --version 0.23.0 --locked
-          cargo audit
+          tool=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl --retry 3 -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$tool.tgz" -o "$RUNNER_TEMP/audit.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" "$tool/cargo-audit"
+          "$RUNNER_TEMP/$tool/cargo-audit" audit
   agent:
     needs: preflight
     if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
