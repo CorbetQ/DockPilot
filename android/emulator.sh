@@ -43,6 +43,32 @@ finish_emulator() {
   kill "$emu" || true
   exit "$result"
 }
+# A freshly booted AVD can put a Pixel Launcher ANR over a healthy activity.
+# Only dismiss that specific package on this disposable emulator. DockPilot
+# crashes and ANRs must still fail the test, including during an upgrade.
+wait_for_activity() {
+  local deadline=$((SECONDS + $1)) focus
+  while ((SECONDS < deadline)); do
+    focus=$(timeout 10 adb shell dumpsys window | grep -F 'mCurrentFocus=' || true)
+    if timeout 10 adb logcat -d -b crash | grep -F com.corbetq.dockpilot; then
+      return 1
+    fi
+    case "$focus" in
+      *"Application Not Responding: com.google.android.apps.nexuslauncher}"*)
+        echo "Stopping stalled Pixel Launcher on the test AVD."
+        timeout 10 adb shell am force-stop com.google.android.apps.nexuslauncher
+        ;;
+      *"Application Not Responding: com.corbetq.dockpilot}"*) return 1 ;;
+      *"mCurrentFocus=Window"*"com.corbetq.dockpilot/android.app.NativeActivity"*)
+        echo "$focus"
+        return 0
+        ;;
+    esac
+    sleep 2
+  done
+  echo "Timed out waiting for DockPilot. $focus" >&2
+  return 124
+}
 trap finish_emulator EXIT
 sleep 10
 tail -30 emulator.log
@@ -67,11 +93,7 @@ if [[ "${1:-}" == --upgrade ]]; then
     timeout 60 adb install "$apk"
   fi
   timeout 60 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
-  timeout 115 bash -c '
-    until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
-      if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi
-      sleep 2
-    done'
+  wait_for_activity 115
   sleep 5
   adb shell pidof com.corbetq.dockpilot
   adb shell dumpsys activity activities | grep -E '(mResumedActivity|topResumedActivity).*com.corbetq.dockpilot'
@@ -83,11 +105,7 @@ adb logcat -c
 timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivity
 # A translated ARM64 first launch can outlast the system's am start -W timeout.
 # The splash screen also has a live process, so wait for the real app window.
-timeout 115 bash -c '
-  until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
-    if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi
-    sleep 2
-  done'
+wait_for_activity 115
 sleep 5
 adb exec-out screencap -p > login.png
 adb shell pidof com.corbetq.dockpilot
@@ -164,10 +182,7 @@ adb shell pidof com.corbetq.dockpilot
 # Bring the existing activity back after the foreground demo service completes.
 # Android may evict a background app, in which case a clean login view is valid.
 timeout 45 adb shell am start --activity-reorder-to-front -n com.corbetq.dockpilot/android.app.NativeActivity
-timeout 35 bash -c '
-  until adb shell dumpsys window | grep -E "mCurrentFocus=Window.*com[.]corbetq[.]dockpilot/android[.]app[.]NativeActivity"; do
-    sleep 1
-  done'
+wait_for_activity 35
 adb exec-out screencap -p > resumed.png
 adb shell pidof com.corbetq.dockpilot
 if adb logcat -d -b crash | grep -q com.corbetq.dockpilot; then exit 1; fi
