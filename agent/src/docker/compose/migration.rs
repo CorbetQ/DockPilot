@@ -6,6 +6,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod config;
+mod procedures;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,7 @@ mod tests;
 const STALE: &str = "Le projet, les services ou les images ont changé. Préparez un nouveau plan.";
 const SIDE_EFFECT: &str = "La modification affecte d’autres paramètres ou services. Vérifiez le fichier Compose et les variables partagées.";
 
-fn dotenv(project: &Project) -> Result<Option<String>> {
+pub(super) fn dotenv(project: &Project) -> Result<Option<String>> {
     let path = project.cwd.join(".env");
     match fs::symlink_metadata(&path) {
         Ok(_) => Ok(Some(read_file(&path).context(
@@ -24,7 +25,7 @@ fn dotenv(project: &Project) -> Result<Option<String>> {
     }
 }
 
-fn model(project: &Project, name: &str, env: Option<&Path>) -> Result<Value> {
+pub(super) fn model(project: &Project, name: &str, env: Option<&Path>) -> Result<Value> {
     let mut cmd = project.command(name);
     if let Some(path) = env {
         cmd.arg("--env-file").arg(path);
@@ -186,26 +187,17 @@ struct Edit<'a> {
     new: &'a str,
 }
 
-fn backup_and_commit(
-    state: &Path,
+fn commit(
+    saved: &Path,
     project: &Project,
     env: Option<&str>,
     plan: &config::Plan,
     validate: impl FnOnce() -> Result<()>,
-) -> Result<PathBuf> {
-    let backup = tempfile::Builder::new()
-        .prefix("migration-")
-        .tempdir_in(state)?;
-    fs::set_permissions(backup.path(), Permissions::from_mode(0o700))?;
+) -> Result<()> {
     let mut edits = vec![];
-    save_json(
-        &backup.path().join("project.json"),
-        &json!({"files":project.files,"directory":project.cwd}),
-    )?;
     for (i, path) in project.files.iter().enumerate() {
         let old = &project.contents[i];
         let new = &plan.contents[i];
-        write_file(&backup.path().join(format!("{i}.yaml")), old, None)?;
         if old != new {
             edits.push(Edit {
                 path: path.clone(),
@@ -216,7 +208,6 @@ fn backup_and_commit(
     }
     if let Some(new) = plan.dotenv.as_deref() {
         let old = env.context(STALE)?;
-        write_file(&backup.path().join(".env"), old, None)?;
         edits.push(Edit {
             path: project.cwd.join(".env"),
             old,
@@ -224,9 +215,6 @@ fn backup_and_commit(
         });
     }
     ensure!(!edits.is_empty(), STALE);
-    File::open(backup.path())?.sync_all()?;
-    let saved = backup.keep();
-    File::open(state)?.sync_all()?;
     let mut written = 0;
     let result = (|| -> Result<()> {
         for edit in &edits {
@@ -247,12 +235,9 @@ fn backup_and_commit(
             "Restauration incomplète. Aucun démarrage demandé. Contrôlez les fichiers et la sauvegarde {}.",
             saved.display()
         );
-        bail!(
-            "{e} Aucun déploiement lancé. Sauvegarde des fichiers dans {}.",
-            saved.display()
-        );
+        bail!("{e} Aucun déploiement lancé.");
     }
-    Ok(saved)
+    Ok(())
 }
 
 fn validate_request(req: &Request, p: &Value) -> Result<bool> {
@@ -323,11 +308,26 @@ pub(super) fn handle(req: &Request, p: &Value, root: &Path) -> Result<Value> {
     let staged = staged_model(name, &project, &plan)?;
     ensure_delta(&original, &staged, &plan, &target)?;
     let changes = runtime::resolve(name, &project, &original, &plan)?;
-    let revision = token(req, p, &project, env.as_deref(), &original, &plan, &changes)?;
+    let group = safety::Group::prepare(name, &original, &state)?;
+    let revision = group.bind(&token(
+        req,
+        p,
+        &project,
+        env.as_deref(),
+        &original,
+        &plan,
+        &changes,
+    )?)?;
     if !apply {
         let mut response = review(&original, &plan, &changes, &target);
         response["token"] = json!(revision);
         response["yamlChanged"] = json!(plan.contents != project.contents);
+        response["dataBackup"] = group.summary();
+        let change = changes
+            .iter()
+            .find(|c| c.service == service)
+            .context(STALE)?;
+        response["procedures"] = procedures::fetch(&change.from, &change.version, &target);
         return Ok(response);
     }
     ensure!(p["token"] == revision, STALE);
@@ -342,27 +342,34 @@ pub(super) fn handle(req: &Request, p: &Value, root: &Path) -> Result<Value> {
             && model(&project, name, None)? == original,
         STALE
     );
-    runtime::recheck(name, &changes, &original)?;
-    let backup = backup_and_commit(&state, &project, env.as_deref(), &plan, || {
-        ensure!(
-            Project::load(req, root, &manifest)?.contents == plan.contents
-                && dotenv(&project)?.as_ref() == plan.dotenv.as_ref().or(env.as_ref()),
-            STALE
-        );
-        ensure_delta(&original, &model(&project, name, None)?, &plan, &target)?;
-        runtime::recheck(name, &changes, &original)?;
-        save_json(
-            &manifest,
-            &json!({"name":name,"files":project.files,"directory":project.cwd}),
-        )
-    })?;
-    runtime::deploy(&project, name, &changes).with_context(|| {
-        format!(
-            "Déploiement possiblement partiel. Vérifiez les services, la base et les journaux avant toute autre action. Pas de retour automatique après démarrage. Sauvegarde des fichiers dans {}.",
-            backup.display()
-        )
-    })?;
-    Ok(
-        json!({"message":format!("Migration vers {target} effectuée. Services en marche. Vérifiez le fonctionnement de l’application."),"backup":backup}),
-    )
+    runtime::recheck(name, &changes, &original, false)?;
+    let targets = changes
+        .iter()
+        .map(|c| c.service.as_str())
+        .collect::<Vec<_>>();
+    group.protect(&state, &project, env.as_deref(), &targets, |backup, guard| {
+        // Copying a photo library may take hours. Check the original files
+        // and the exact downloaded manifests again before the first edit.
+        ensure!(Project::load(req, root, &manifest)? == project
+            && dotenv(&project)? == env && model(&project, name, None)? == original, STALE);
+        runtime::recheck(name, &changes, &original, guard.stopped())?;
+        commit(backup, &project, env.as_deref(), &plan, || {
+            ensure!(
+                Project::load(req, root, &manifest)?.contents == plan.contents
+                    && dotenv(&project)?.as_ref() == plan.dotenv.as_ref().or(env.as_ref()),
+                STALE
+            );
+            ensure_delta(&original, &model(&project, name, None)?, &plan, &target)?;
+            runtime::recheck(name, &changes, &original, guard.stopped())?;
+            save_json(
+                &manifest,
+                &json!({"name":name,"files":project.files,"directory":project.cwd}),
+            )
+        })?;
+        guard.handoff();
+        runtime::deploy(&project, name, &changes).context(
+            "Déploiement possiblement partiel. Vérifiez les services, la base et les journaux avant toute autre action. Pas de retour automatique après démarrage."
+        )?;
+        Ok(json!({"message":format!("Migration vers {target} effectuée. Services en marche. Vérifiez le fonctionnement de l’application."),"backup":backup}))
+    })
 }

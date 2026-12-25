@@ -462,7 +462,37 @@ fn update(p: &Value) -> Result<Value> {
         ensure!(digest(text(&image["Id"])), STALE);
         platform.check_download(image)?;
         deploy::check_network_users(&info, &engine("GET", "/containers/json?all=1", None, 8)?)?;
-        deploy::replace(&deploy::Docker, &info, body, &target, image, &platform)
+        let Some(plan) = compose::safety::Single::prepare(&info)? else {
+            return deploy::replace(
+                &deploy::Docker,
+                &info,
+                body,
+                &target,
+                image,
+                &platform,
+                || Ok(()),
+            );
+        };
+        let mut saved = None;
+        let result = deploy::replace(
+            &deploy::Docker,
+            &info,
+            body,
+            &target,
+            image,
+            &platform,
+            || {
+                saved = Some(plan.save(&info)?);
+                Ok(())
+            },
+        );
+        if let Some(path) = saved {
+            let note = format!("Sauvegarde des données dans {}.", path.display());
+            return result
+                .map(|v| json!(format!("{} {note}", text(&v))))
+                .map_err(|e| anyhow!("{e} {note}"));
+        }
+        result
     })();
     // A later Compose "up" must not reintroduce a failed image. Only restore
     // the tag we actually moved and only if nobody has subsequently changed it.

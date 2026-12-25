@@ -26,6 +26,23 @@ fn mono(ui: &mut Ui, value: &str, color: Color32) {
     );
 }
 
+fn warning(ui: &mut Ui, t: Theme, message: &str) {
+    ui.colored_label(if t.dark { rgb(0xffd68c) } else { rgb(0x86520a) }, message);
+}
+
+fn excerpts(ui: &mut Ui, t: Theme, proc: &Procedure, notes: &str, step: &advisor::Step) {
+    let mut previous = "";
+    for (i, (source, number, line)) in proc.lines(notes).enumerate() {
+        if step.lines.binary_search(&(i + 1)).is_ok() {
+            if source != previous {
+                ui.colored_label(t.primary, source);
+                previous = source;
+            }
+            mono(ui, &format!("{number}  {line}"), t.body);
+        }
+    }
+}
+
 impl Migration {
     fn setup(&mut self, ui: &mut Ui, t: Theme) {
         ui.label("Service à mettre à jour");
@@ -44,6 +61,7 @@ impl Migration {
             self.target = if self.immich() { "v4.0.1" } else { "" }.into();
             self.intermediate.clear();
             self.completed.clear();
+            self.saved.clear();
             self.error.clear();
         }
         mono(ui, &self.services[self.index].image, t.muted);
@@ -51,7 +69,7 @@ impl Migration {
             t.panel().fill(t.soft).inner_margin(12).show(ui,|ui|{
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Immich  ·  Passage à la v4").font(font(15.,true)).color(t.primary));
-                ui.label("Le serveur et le service de machine learning présent dans le projet seront mis à jour ensemble. PostgreSQL reste en place.");
+                ui.label("Mise à jour du serveur et du service ML s’il est présent. La version de PostgreSQL reste inchangée.");
                 link(ui,"Guide officiel de migration",GUIDE);
             });
         }
@@ -84,14 +102,27 @@ impl Migration {
             });
         ui.separator();
         ui.label(
-            RichText::new("Procédure de l’éditeur  ·  IA locale")
+            RichText::new("Procédure automatique  ·  IA locale")
                 .font(font(14., true))
                 .color(t.primary),
         );
+        ui.label("À chaque palier, le serveur consulte le dépôt GitHub officiel du service reconnu. L’IA classe les consignes ici, sans les exécuter.");
+        CollapsingHeader::new("Ajouter des notes personnelles")
+            .id_salt(("manual", self.id))
+            .default_open(!self.notes.is_empty())
+            .show(ui, |ui| self.manual_notes(ui, t));
         caption(
             ui,
             t,
-            "Facultatif. Collez les consignes sans secrets. Les notes restent ici et aucune commande du texte ne sera exécutée.",
+            "La préparation du plan vérifie les images et les données à sauvegarder sans arrêter les services.",
+        );
+    }
+
+    fn manual_notes(&mut self, ui: &mut Ui, t: Theme) {
+        caption(
+            ui,
+            t,
+            "Facultatif, notamment si GitHub est inaccessible. Ces notes restent sur cet appareil et s’appliquent à tous les paliers. Évitez les secrets.",
         );
         editor::phone_edit(
             ui,
@@ -126,11 +157,6 @@ impl Migration {
                 );
             });
         }
-        caption(
-            ui,
-            t,
-            "L’analyse vérifie le projet et les images du registre sans déployer de service.",
-        );
     }
 
     fn changes(&self, ui: &mut Ui, t: Theme) {
@@ -179,21 +205,113 @@ impl Migration {
             if v["cache"] == true {
                 caption(ui, t, "Montage /cache détecté sur le serveur Immich.");
             }
-            ui.horizontal_wrapped(|ui| {
-                link(ui, "Guide Immich", GUIDE);
-                link(
-                    ui,
-                    "Notes de version",
-                    &format!("https://github.com/immich-app/immich/releases/tag/{target}"),
-                );
-            });
         }
         for message in arr(&v["warnings"]) {
-            ui.label(RichText::new(s(message)).color(if t.dark {
-                rgb(0xffd68c)
+            warning(ui, t, s(message));
+        }
+    }
+
+    fn sources(&self, ui: &mut Ui, t: Theme) {
+        let proc = &self.procedure;
+        if !proc.sources.is_empty() {
+            ui.label(
+                RichText::new("Consignes importées  ·  IA locale")
+                    .font(font(15., true))
+                    .color(t.primary),
+            );
+            caption(ui, t, &format!("GitHub  ·  {}", proc.repo));
+            for source in &proc.sources {
+                ui.push_id(&source.url, |ui| {
+                    ui.collapsing(format!("Lire · {}", source.tag), |ui| {
+                        link(ui, "Voir l’original sur GitHub", &source.url);
+                        for (i, line) in source.text.lines().enumerate() {
+                            if !line.trim().is_empty() {
+                                mono(ui, &format!("{}  {line}", i + 1), t.body);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        if !proc.warning.is_empty() {
+            warning(ui, t, &proc.warning);
+            if self.immich() {
+                ui.horizontal_wrapped(|ui| {
+                    link(ui, "Guide Immich", GUIDE);
+                    link(
+                        ui,
+                        "Notes de version",
+                        &format!(
+                            "https://github.com/immich-app/immich/releases/tag/{}",
+                            s(&self.preview["target"])
+                        ),
+                    );
+                });
+            }
+        }
+        if !self.notes.trim().is_empty() {
+            caption(ui, t, "Notes personnelles analysées sur cet appareil.");
+        }
+    }
+
+    fn backup_plan(&self, ui: &mut Ui, t: Theme) {
+        let data = &self.preview["dataBackup"];
+        let count = data["count"].as_u64().unwrap_or_default();
+        let skipped = data["skipped"].as_u64().unwrap_or_default();
+        let services = arr(&data["services"])
+            .iter()
+            .map(s)
+            .collect::<Vec<_>>()
+            .join(", ");
+        t.panel().fill(t.soft).inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Sauvegarde automatique").color(t.primary).font(font(15., true)));
+            if count > 0 {
+                let mounts = if count == 1 { "montage" } else { "montages" };
+                ui.label(format!("Configuration et {count} {mounts} en écriture"));
+                caption(ui,t,&format!("Estimation {}  ·  Libre {}", dashboard::bytes(&data["bytes"]), dashboard::bytes(&data["free"])));
             } else {
-                rgb(0x86520a)
-            }));
+                warning(ui,t,"Configuration seule. Aucun montage de données à sauvegarder.");
+            }
+            if skipped > 0 {
+                caption(ui,t,&format!("Montages exclus · {skipped} (lecture seule, temporaires ou sockets)"));
+            }
+            if !services.is_empty() {
+                ui.label(RichText::new("Arrêt pendant la copie").font(font(14.,true)));
+                ui.label(&services);
+                caption(ui,t,"DockPilot redémarre ces services après la copie. La durée dépend du volume de données.");
+            }
+        });
+        caption(
+            ui,
+            t,
+            "La copie reste sur le serveur. Elle inclut les volumes locaux et les montages persistants en écriture du projet. Les données externes, en lecture seule ou hors montage sont exclues. Prévoyez une copie hors serveur.",
+        );
+    }
+
+    fn saved_paths(&self, ui: &mut Ui, t: Theme) {
+        for saved in self.saved.iter().rev() {
+            ui.push_id(&saved.path, |ui| {
+                ui.label(
+                    RichText::new(format!("Sauvegarde avant {}", saved.target))
+                        .font(font(15., true))
+                        .color(t.primary),
+                );
+                caption(
+                    ui,
+                    t,
+                    if saved.data {
+                        "Données et configuration sur le serveur"
+                    } else {
+                        "Configuration seule sur le serveur"
+                    },
+                );
+                mono(ui, &saved.path, t.body);
+                #[cfg(not(target_os = "android"))]
+                if btn(ui, "Copier le chemin") {
+                    ui.ctx().copy_text(saved.path.clone());
+                }
+            });
         }
     }
 
@@ -225,7 +343,7 @@ impl Migration {
             ui.painter()
                 .rect_filled(filled, 3, if count == total { t.green } else { t.primary });
         }
-        if !self.notes.is_empty() {
+        if !self.notes.is_empty() || !self.procedure.sources.is_empty() {
             caption(
                 ui,
                 t,
@@ -249,17 +367,11 @@ impl Migration {
                 if !step.lines.is_empty() {
                     ui.collapsing(
                         if step.lines.len() == 1 {
-                            format!("Consigne · ligne {}", step.lines[0])
+                            "Lire la consigne".to_string()
                         } else {
                             format!("Consignes · {} lignes", step.lines.len())
                         },
-                        |ui| {
-                            for (index, line) in self.notes.lines().enumerate() {
-                                if step.lines.contains(&(index + 1)) {
-                                    mono(ui, &format!("{}  {line}", index + 1), t.body);
-                                }
-                            }
-                        },
+                        |ui| excerpts(ui, t, &self.procedure, &self.notes, step),
                     );
                 }
                 ui.separator();
@@ -287,35 +399,39 @@ impl Migration {
                     ui.label(if self.applying() {
                         "Migration en cours…"
                     } else {
-                        "Vérification du projet et des images…"
+                        "Vérification du projet, recherche des consignes et préparation de la sauvegarde…"
                     });
                 });
                 if self.applying() {
                     self.changes(ui, t);
-                    ui.label("Gardez la session ouverte pendant le téléchargement, la sauvegarde de la configuration, le déploiement et le contrôle des services.");
+                    ui.label("Gardez la session ouverte pendant le téléchargement, la sauvegarde, le déploiement et le contrôle des services.");
+                    self.backup_plan(ui, t);
                 }
             }
             Phase::Review => {
                 self.changes(ui, t);
+                self.sources(ui, t);
+                self.backup_plan(ui, t);
                 ui.separator();
                 self.checklist(ui, t, false);
                 ui.collapsing("Contrôles prévus après le déploiement", |ui| {
                     for c in self.checks.iter().filter(|c| c.step.after) {
                         ui.label(c.step.detail);
-                        for (i, line) in self.notes.lines().enumerate() {
-                            if c.step.lines.contains(&(i + 1)) {
-                                mono(ui, &format!("{}  {line}", i + 1), t.body);
-                            }
-                        }
+                        excerpts(ui, t, &self.procedure, &self.notes, &c.step);
                     }
                 });
             }
             Phase::Confirm => {
                 self.changes(ui, t);
-                ui.label("Seuls les services listés seront recréés. Une interruption est possible. DockPilot sauvegarde la configuration. Les données et migrations de schéma ne sont pas restaurées automatiquement.");
+                self.backup_plan(ui, t);
+                ui.label("Si la sauvegarde échoue, le déploiement est bloqué. Après démarrage, les données et le schéma de la base ne sont pas restaurés automatiquement.");
                 ui.checkbox(
                     &mut self.backup,
-                    "J’ai vérifié mes sauvegardes des données et de la base.",
+                    if self.preview["dataBackup"]["count"] == 0 {
+                        "J’accepte l’interruption et la sauvegarde de la configuration seule."
+                    } else {
+                        "J’autorise l’arrêt temporaire des services indiqués pour la sauvegarde."
+                    },
                 );
                 ui.label(format!("Saisissez « {} » pour déployer.", self.project));
                 editor::phone_edit(
@@ -328,6 +444,7 @@ impl Migration {
             }
             Phase::Done => {
                 ui.label(&self.result);
+                self.saved_paths(ui, t);
                 self.checklist(ui, t, true);
                 if !self.remaining.is_empty() {
                     caption(
@@ -340,6 +457,7 @@ impl Migration {
             Phase::Failed => {
                 ui.colored_label(if t.dark { rgb(0xffa0ab) } else { RED }, &self.error);
                 ui.label("La procédure est interrompue. Vérifiez l’état du projet, ses journaux et la base avant toute nouvelle tentative.");
+                self.saved_paths(ui, t);
             }
         }
     }

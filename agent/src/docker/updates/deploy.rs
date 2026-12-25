@@ -209,10 +209,12 @@ impl Runtime for Docker {
         Ok(text(&response["Id"]).to_owned())
     }
     fn run(&self, args: &[&str]) -> Result<()> {
-        execute(
-            command().arg("container").args(args),
-            if args[0] == "stop" { 45 } else { 15 },
-        )?;
+        let mut cmd = command();
+        cmd.arg("container").args(args);
+        if args[0] == "stop" {
+            cmd.args(["--timeout", "90"]);
+        }
+        execute(&mut cmd, if args[0] == "stop" { 110 } else { 15 })?;
         Ok(())
     }
 }
@@ -247,6 +249,7 @@ pub(super) fn replace(
     target: &Target,
     pulled: &Value,
     platform: &Platform,
+    backup_data: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     eligible(info)?;
     let cid = text(&info["Id"]);
@@ -310,6 +313,7 @@ pub(super) fn replace(
                 .run(&["stop", cid])
                 .context("Impossible d’arrêter le conteneur initial.")?;
         }
+        backup_data()?;
         renamed = true;
         docker
             .run(&["rename", cid, &backup])

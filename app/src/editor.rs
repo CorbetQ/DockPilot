@@ -979,7 +979,7 @@ impl Pilot {
             ),
             "update" => (
                 "Tout actualiser et déployer",
-                "Docker Compose appliquera aussi vos modifications, téléchargera les images du projet puis relancera les services concernés. Des connexions peuvent être interrompues. Sauvegardez vos volumes avant de continuer.",
+                "DockPilot arrêtera le projet pendant la copie des volumes locaux et des dossiers accessibles en écriture. Compose appliquera aussi vos modifications et téléchargera les images. Prévoyez assez d’espace sur le serveur et une sauvegarde séparée des données externes.",
             ),
             _ => (
                 "Déployer",

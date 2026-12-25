@@ -344,6 +344,10 @@ impl Mock {
             &target,
             &json!({"Id":hash(2)}),
             &platform("arm64", "v8"),
+            || {
+                ensure!(self.fault != "archive", "Sauvegarde impossible.");
+                Ok(())
+            },
         )
     }
     fn called(&self, args: &[&str]) -> bool {
@@ -683,4 +687,15 @@ fn floating_immich_compose_images_require_coordinated_migration() -> Result<()> 
     }
     require_safe_tag(&project, &reference("nginx:latest")?)?;
     Ok(())
+}
+
+#[test]
+fn backup_failure_never_starts_the_candidate_and_resumes_the_original() {
+    let m = Mock::new(true, true, "archive");
+    let error = m.run().unwrap_err().to_string();
+    assert!(error.contains("Sauvegarde impossible."), "{error}");
+    assert!(m.called(&["stop", &id(1)]));
+    assert!(m.called(&["start", &id(1)]));
+    assert!(!m.called(&["start", &id(2)]));
+    assert!(m.called(&["rm", &id(2)]));
 }

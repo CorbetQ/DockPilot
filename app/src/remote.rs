@@ -596,12 +596,12 @@ impl Remote {
             | "checkUpdates" | "alertSnapshot" | "updateContainer" | "sshRootStatus"
             | "sshRootSet" => {
                 let seconds = match op {
+                    "composeApply" if p["action"] == "update" => 6 * 3600,
                     "composeApply" | "recreate" => 900,
-                    "composeMigrate" if p["action"] == "preview" => 240,
-                    "composeMigrate" => 1800,
+                    "composeMigrate" if p["action"] == "preview" => 360,
+                    "composeMigrate" | "updateContainer" => 6 * 3600,
                     "checkUpdates" => 110,
                     "sshRootSet" => 150,
-                    "updateContainer" => 900,
                     "live" | "alertSnapshot" => 20,
                     _ => 120,
                 };

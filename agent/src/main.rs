@@ -17,6 +17,19 @@ fn dispatch() -> Result<Value> {
     let input: Value = serde_json::from_slice(&buffer)?;
     let op = input["op"].as_str().unwrap_or_default();
     let payload = &input["payload"];
+    if op == "updateContainer"
+        || (op == "composeMigrate" && payload["action"] == "apply")
+        || (op == "composeApply" && payload["action"] == "update")
+    {
+        // This is a one-request SSH process. A network drop during the
+        // cold copy must not bypass the guard that resumes the services.
+        // SAFETY: SIG_IGN installs no user callback or shared state.
+        let previous = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        ensure!(
+            previous != libc::SIG_ERR,
+            "Protection de la session SSH indisponible."
+        );
+    }
     match op {
         "sshRootStatus" | "sshRootSet" => ssh_root::handle(op, payload),
         // Keep host alerts available even if Docker is unavailable, and vice versa.

@@ -121,6 +121,22 @@ fn project(dir: &Path) -> Result<Project> {
     })
 }
 
+fn backup_and_commit(
+    state: &Path,
+    p: &Project,
+    env: Option<&str>,
+    plan: &config::Plan,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<PathBuf> {
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(state)?;
+    safety::save_configuration(dir.path(), p, env)?;
+    let saved = dir.keep();
+    commit(&saved, p, env, plan, validate)?;
+    Ok(saved)
+}
+
 #[test]
 fn predeployment_error_restores_only_our_edits_and_never_blindly_overwrites_a_file() -> Result<()> {
     let tmp = tempfile::tempdir()?;

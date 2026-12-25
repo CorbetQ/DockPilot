@@ -3,6 +3,8 @@
 use super::*;
 use semver::Version;
 mod advisor;
+mod procedure;
+use procedure::Procedure;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -46,6 +48,12 @@ struct Check {
     checked: bool,
 }
 
+struct Saved {
+    target: String,
+    path: String,
+    data: bool,
+}
+
 pub(super) struct Migration {
     project: String,
     files: V,
@@ -54,12 +62,14 @@ pub(super) struct Migration {
     target: String,
     intermediate: String,
     notes: String,
+    procedure: Procedure,
     checks: Vec<Check>,
     phase: Phase,
     preview: V,
     remaining: VecDeque<String>,
     completed: Vec<String>,
     backup: bool,
+    saved: Vec<Saved>,
     confirm: String,
     error: String,
     result: String,
@@ -157,12 +167,14 @@ impl Migration {
             target: target.into(),
             intermediate: String::new(),
             notes: String::new(),
+            procedure: Procedure::default(),
             checks: vec![],
             phase: Phase::Setup,
             preview: V::Null,
             remaining: VecDeque::new(),
             completed: vec![],
             backup: false,
+            saved: vec![],
             confirm: String::new(),
             error: String::new(),
             result: String::new(),
@@ -189,14 +201,9 @@ impl Migration {
             return Err("Revenez d’abord au choix de la version.");
         }
         self.remaining = targets(self.immich(), &self.intermediate, &self.target)?;
-        let target = self.remaining.front().ok_or("Choisissez une version.")?;
-        self.checks = advisor::plan(self.immich(), target, &self.notes)?
-            .into_iter()
-            .map(|step| Check {
-                step,
-                checked: false,
-            })
-            .collect();
+        advisor::validate(&self.notes)?;
+        self.checks.clear();
+        self.procedure = Procedure::default();
         self.backup = false;
         self.confirm.clear();
         self.error.clear();
@@ -208,10 +215,12 @@ impl Migration {
     }
 
     fn ready(&self, after: bool) -> bool {
-        self.checks
-            .iter()
-            .filter(|c| c.step.after == after)
-            .all(|c| c.checked)
+        !self.checks.is_empty()
+            && self
+                .checks
+                .iter()
+                .filter(|c| c.step.after == after)
+                .all(|c| c.checked)
     }
 
     fn apply(&mut self) -> Option<V> {
@@ -219,7 +228,6 @@ impl Migration {
             || !self.backup
             || self.confirm != self.project
             || !self.ready(false)
-            || self.checks.is_empty()
             || s(&self.preview["token"]).is_empty()
             || self.remaining.front().map(String::as_str) != self.preview["target"].as_str()
         {
@@ -238,8 +246,15 @@ impl Migration {
     pub(super) fn received(&mut self, response: Result<V, String>) {
         match self.phase {
             Phase::Inspecting => match response {
-                Ok(v)
+                Ok(mut v)
                     if !s(&v["token"]).is_empty()
+                        && v["dataBackup"]["count"]
+                            .as_u64()
+                            .zip(v["dataBackup"]["services"].as_array())
+                            .is_some_and(|(count, services)| {
+                                (count == 0 || !services.is_empty())
+                                    && services.iter().all(|name| !s(name).is_empty())
+                            })
                         && v["immich"] == self.immich()
                         && v["target"].as_str() == self.remaining.front().map(String::as_str)
                         && arr(&v["images"])
@@ -251,6 +266,19 @@ impl Migration {
                                 .all(|k| !s(&i[k]).is_empty())
                         }) =>
                 {
+                    self.procedure = Procedure::read(v["procedures"].take());
+                    self.checks = advisor::analyse(
+                        self.immich(),
+                        s(&v["target"]),
+                        &self.procedure,
+                        &self.notes,
+                    )
+                    .into_iter()
+                    .map(|step| Check {
+                        step,
+                        checked: false,
+                    })
+                    .collect();
                     self.preview = v;
                     self.phase = Phase::Review;
                 }
@@ -266,14 +294,13 @@ impl Migration {
                 self.backup = false;
                 self.preview["token"] = V::Null;
                 match response {
-                    Ok(v) if !s(&v["message"]).is_empty() => {
+                    Ok(v) if !s(&v["message"]).is_empty() && !s(&v["backup"]).is_empty() => {
                         self.result = s(&v["message"]).to_owned();
-                        if !s(&v["backup"]).is_empty() {
-                            self.result.push_str(&format!(
-                                "\nSauvegarde de la configuration\n{}",
-                                s(&v["backup"])
-                            ));
-                        }
+                        self.saved.push(Saved {
+                            target: s(&self.preview["target"]).into(),
+                            path: s(&v["backup"]).into(),
+                            data: self.preview["dataBackup"]["count"] != 0,
+                        });
                         for image in arr(&self.preview["images"]) {
                             if let Some(c) = self
                                 .services

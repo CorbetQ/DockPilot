@@ -1,4 +1,4 @@
-# DockPilot 2.3 pour Windows et Android ARM64
+# DockPilot 2.6 pour Windows et Android ARM64
 
 DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Démo** sur Android ou **Explorer la démo** sur PC permet de découvrir les commandes sans serveur.
 
@@ -17,14 +17,13 @@ Pour une compilation de `main`, ouvrez [GitHub Actions](https://github.com/Corbe
 
 ### Vérification avec PowerShell
 
-Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. Dans le dossier des quatre fichiers, remplacez `v2.1.0` par le tag téléchargé. Pour un artefact de `main`, affectez `'refs/heads/main'` à `$ref`. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
+Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. L’exemple utilise la référence de finalisation de la v2.6.0. Pour les autres versions, utilisez le workflow et la référence indiqués dans les notes de publication. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$tag = 'v2.1.0'
-$ref = "refs/tags/$tag"
+$ref = 'refs/heads/release/v2.6.0'
 $repo = 'CorbetQ/DockPilot'
-$workflow = "$repo/.github/workflows/windows-arm64.yml"
+$workflow = "$repo/.github/workflows/release-v260.yml"
 $zip = 'DockPilot-Windows-ARM64.zip'
 $sums = @(Get-Content -LiteralPath .\SHA256SUMS.txt)
 function Test-DockPilotProvenance([string]$Path) {
@@ -76,6 +75,8 @@ Dans la démo, les modifications restent en mémoire et disparaissent en quittan
 | Auxiliaire temporaire | Dossier personnel du compte SSH accessible en écriture et autorisant l’exécution, shell compatible et outils usuels dont `uname`, `mktemp`, `cat`, `wc` et `chmod` |
 | Conteneurs | Client Docker et Docker Engine local accessible sur `/var/run/docker.sock` |
 | Projets | Module Docker Compose v2 et permissions sur les fichiers concernés et sur `/opt/dockpilot` |
+| Procédures officielles | `curl`, certificats TLS et accès HTTPS sortant vers `api.github.com` |
+| Sauvegardes automatiques | GNU tar avec ACL, attributs étendus et prise en charge SELinux, droits de lecture des données et accès en écriture à `/opt/dockpilot` |
 | Suivi continu facultatif | Accès root, systemd et espace libre pour la base SQLite locale |
 
 Pour contrôler les principaux prérequis, utilisez une console de confiance du serveur avec le compte prévu.
@@ -154,7 +155,7 @@ Le masquage des secrets dans les journaux et les aperçus est partiel. Protégez
 
 1. Ouvrez **Conteneurs** (onglet **Services** sur téléphone), puis **Mises à jour**. **Tout vérifier** actualise la liste. Une vérification individuelle est aussi disponible dans la fiche d’un conteneur.
 2. DockPilot interroge le registre de chaque image avec `docker manifest inspect --verbose` depuis le serveur et compare l’image de la plateforme courante au **même tag**. Si la commande échoue, il essaie aussi `docker buildx imagetools inspect --raw` lorsque Buildx est installé. Dans un lot, les copies d’une même image partagent la recherche pour une plateforme donnée. Chaque déploiement vérifie de nouveau le registre. Une vérification seule ne télécharge pas les couches et ne modifie aucun tag local. Pour un registre privé, vérifiez l’authentification Docker du compte effectif, donc celle de root après élévation.
-3. Vérifiez le nom du conteneur, le dépôt et les deux empreintes. **Sauvegardez vos données**, puis choisissez **Mettre à jour** et confirmez avec **Déployer**. Gardez la session ouverte. DockPilot vérifie à nouveau la cible, télécharge l’image puis remplace le conteneur sélectionné avec ses montages, ses réseaux et sa configuration. Le tag local téléchargé pourra être utilisé pour de futures créations de conteneurs.
+3. Vérifiez le nom du conteneur, le dépôt et les deux empreintes. Vérifiez l’espace disponible pour la sauvegarde et les éventuelles données externes, puis choisissez **Mettre à jour** et confirmez avec **Déployer**. Gardez la session ouverte. DockPilot vérifie à nouveau la cible, télécharge l’image puis remplace le conteneur sélectionné avec ses montages, ses réseaux et sa configuration. Le tag local téléchargé pourra être utilisé pour de futures créations de conteneurs.
 4. Si le service fonctionnait, DockPilot vérifie sa stabilité et attend son éventuel contrôle de santé Docker pendant au maximum 75 secondes. En cas d’échec, il tente de restaurer le conteneur précédent. Un conteneur initialement arrêté reste arrêté, sans test de démarrage. Contrôlez les journaux et le bon fonctionnement de l’application.
 
 **Pour cibler un projet**, ouvrez le projet Compose puis choisissez **Vérifier les images** après avoir déployé ou annulé les modifications en cours. Cette vérification porte sur les conteneurs existants du projet. Dans **Mises à jour**, recherchez un service, un projet ou une image, filtrez les résultats, arrêtez la vérification après le lot en cours ou utilisez **Réessayer les erreurs**.
@@ -169,11 +170,40 @@ Pour un conteneur autonome, l’ancien est conservé à l’arrêt avec un suffi
 
 1. Dans **Services → Mises à jour** (**Conteneurs** sur PC), ouvrez **Changer de version** ou **Migrer Immich**. Vous pouvez aussi ouvrir un projet sans modifications en attente et choisir **Migrer**. Sélectionnez le service dans la liste.
 2. Saisissez un tag de version du même dépôt. Pour une procédure par paliers, indiquez les tags précédant la cible dans **Versions intermédiaires**, séparés par des virgules et dans l’ordre requis. Huit versions sont possibles par procédure, cible comprise.
-3. Vous pouvez coller les consignes officielles en français ou en anglais, sans secrets (32 Kio et 512 lignes maximum). L’IA locale classe chaque ligne par similarité avec des exemples intégrés en Rust. Elle regroupe les points à vérifier et signale les passages incertains. Ouvrez les lignes associées et contrôlez leur sens et leur ordre dans le guide original. L’analyse peut se tromper. Le texte reste sur votre appareil et ne fournit ni commandes ni autorisations à l’agent SSH.
-4. **Préparer le plan** vérifie les fichiers, la configuration résolue par Docker Compose et les images du registre pour la plateforme active. Relisez les changements et cochez les prérequis que vous avez réellement vérifiés. **Sauvegardez vos données et vérifiez leur restauration**, puis confirmez le nom du projet. Gardez la session ouverte.
-5. Pour chaque palier, l’agent vérifie de nouveau le projet et les empreintes des images, télécharge les images ciblées, sauvegarde les fichiers dans un dossier privé sous `/opt/dockpilot/state/<projet>/migration-…` puis applique les changements. Compose redémarre seulement les services listés et attend les contrôles de santé disponibles. Vérifiez le service avant de choisir **Palier suivant**. Chaque palier nécessite un nouveau plan et une confirmation. Fermer l’assistant efface la procédure en mémoire.
+3. Choisissez **Préparer le plan**. DockPilot vérifie les fichiers, les images du registre et les montages actuels. Pour les images reconnues, il consulte automatiquement les notes officielles de la version et les guides disponibles. Cette étape ne coupe aucun service.
+4. Ouvrez les sources et les extraits liés aux contrôles. Vérifiez les prérequis, les services qui seront interrompus et l’espace disponible. Confirmez l’arrêt et saisissez le nom du projet. Gardez la session ouverte.
+5. Pour chaque palier, l’agent vérifie le projet, télécharge et vérifie les images, sauvegarde les données et la configuration puis déploie les versions demandées. Après les contrôles de santé, vérifiez l’application avant de choisir **Palier suivant**. Chaque palier a son propre plan, sa confirmation et son dossier de sauvegarde. Fermer l’assistant efface la procédure en mémoire.
 
-**En cas d’erreur**, contrôlez l’état des conteneurs et leurs journaux. Avant le démarrage, l’agent tente de rétablir les fichiers si leur modification échoue. Une fois le démarrage demandé, il évite toute rétrogradation automatique, car le schéma des données peut déjà avoir changé. Les sauvegardes du projet peuvent contenir des secrets. Elles ne couvrent ni les données des volumes ni le contenu des bases.
+#### Origine des consignes
+
+L’agent interroge `api.github.com` en HTTPS depuis le serveur avec `curl`, sans authentification. Il construit les requêtes à partir d’une liste de dépôts et du numéro de version cible. Il ignore les URL éventuelles des métadonnées Docker, n’envoie ni fichiers, ni identifiants, ni notes privées et ne suit aucune redirection. GitHub peut voir l’adresse IP publique du serveur et les ressources demandées.
+
+Les images officielles reconnues couvrent **Immich, Nextcloud, Paperless-ngx, Vaultwarden, Home Assistant, Jellyfin, Grafana, Nginx Proxy Manager, Portainer CE, AdGuard Home, Uptime Kuma, Gitea, Traefik, Caddy, Prometheus, Navidrome, Syncthing, Actual Budget, Homepage et Pi-hole**. Le [catalogue](agent/src/docker/compose/migration/procedures.rs) précise les noms d’images et les variantes acceptées. Pour Immich, Nextcloud et Paperless-ngx, DockPilot consulte aussi les guides dédiés disponibles. Un passage d’Immich v3 à v4.0.1 inclut les notes de v4.0.0 et le guide de migration de la v4.
+
+L’IA classe localement les extraits en français et en anglais, par similarité avec des exemples intégrés en Rust. **Aucune commande tirée des consignes n’est exécutée.** L’analyse peut manquer un prérequis. Consultez le texte original, notamment si un extrait est limité, si le dépôt ne fournit qu’un journal des changements ou si l’accès à GitHub échoue. Pour une image inconnue, DockPilot ne tente aucune recherche à partir d’un nom privé. Vous pouvez ajouter des notes personnelles facultatives sur l’appareil, dans la limite de 32 Kio et 512 lignes. Les extraits officiels disposent d’un budget distinct de 20 Kio et 320 lignes par palier.
+
+#### Sauvegardes automatiques avant mise à jour
+
+| Action | Périmètre et emplacement sur le serveur |
+| --- | --- |
+| **Migrer** | À chaque palier, configuration et données des conteneurs du projet sous `/opt/dockpilot/state/<projet>/migration-…/` |
+| **Tout actualiser et déployer** | Configuration et données du projet avant les changements sous `/opt/dockpilot/state/<projet>/update-…/` |
+| **Mettre à jour** un conteneur ou une sélection au même tag | Données du conteneur concerné, avant son remplacement, sous `/opt/dockpilot/backups/update-…/` si des données sont à copier |
+
+Les sauvegardes couvrent les volumes Docker locaux sans options et les fichiers ou dossiers montés directement en écriture. L’agent utilise les montages des conteneurs existants. Pour une copie à froid, il arrête les services en marche du périmètre concerné. Sur un projet, il tient compte des dépendances Compose. Une photothèque volumineuse peut nécessiter une longue interruption. Prévoyez la place pour les archives non compressées et une réserve de 256 Mio. La durée maximale de copie et de vérification est de quatre heures. Chaque sauvegarde est conservée sur le serveur, sans rotation automatique. Contrôlez l’espace disponible et gardez une copie indépendante hors du serveur.
+
+**Limites** — Les bases externes, les montages en lecture seule, les sockets, les données temporaires et la couche interne des conteneurs sont exclus. Prévoyez un export natif de votre base, en particulier si elle est externe ou si son moteur va changer. Pour PostgreSQL, la copie du volume à froid exige une version compatible du moteur pour la restauration. Les commandes ordinaires de modification du YAML, de déploiement, de restauration et de suppression ne déclenchent pas cette sauvegarde.
+
+**En cas d’erreur**, un montage non pris en charge, un autre conteneur actif écrivant sur la même source, un arrêt anormal, un manque d’espace ou une erreur de copie bloque le déploiement. L’agent tente de relancer les services qu’il a arrêtés si la sauvegarde échoue. Contrôlez les journaux et l’état réel après une coupure. Une fois la migration lancée, le schéma peut avoir changé. DockPilot ne restaure jamais automatiquement une ancienne copie des données.
+
+#### Vérifier une sauvegarde et préparer sa restauration
+
+1. Notez le chemin indiqué à la fin de l’opération. Protégez ce dossier privé, qui peut contenir des secrets en clair. Les copies Compose incluent les fichiers numérotés `0.yaml`, `1.yaml`… dans l’ordre de `project.json`, et le fichier `.env` du projet s’il existe.
+2. Sur le serveur, depuis le dossier de sauvegarde, lancez `sha256sum --check data.sha256`. Cette vérification couvre les archives et le manifeste `data.json`. Consultez celui-ci pour retrouver la source de chaque archive, son nom de volume éventuel et son point de montage. Ne poursuivez pas si une empreinte diffère.
+3. Pour tester une archive, créez un répertoire vide et isolé avec `dest=$(mktemp -d)` puis lancez `tar --extract --numeric-owner --acls --xattrs --selinux --file=data-001.tar --directory="$dest"`. Utilisez un répertoire différent par archive. Contrôlez le contenu, les propriétaires et les permissions. Une source de type fichier est archivée sous son nom, un dossier contient l’arborescence relative à sa racine.
+4. Testez la restauration sur une instance isolée avec des versions compatibles. Pour une restauration réelle, arrêtez les services qui écrivent, préservez les données actuelles et suivez le guide de l’éditeur pour rétablir ensemble données, configuration et images. Le bouton **Restaurer** de l’éditeur rétablit uniquement les fichiers Compose.
+
+#### Compatibilité Compose
 
 La procédure guidée exige Docker Compose v2 avec `config --hash` et `up --wait`, un conteneur actif par service ciblé, une image déclarée explicitement et une configuration conforme au déploiement. Les constructions locales, les images épinglées par empreinte, les versions partagées ambiguës ou les changements de moteur de base de données demandent une intervention séparée. Pour un tag dont la version ne peut être comparée, vérifiez l’ordre des versions vous-même. **Tout actualiser et déployer** reste une opération complète sur le projet.
 
@@ -242,7 +272,8 @@ Sous Windows, fermez l’ancienne application et extrayez la nouvelle version da
 | `%APPDATA%\DockPilot\servers.json` sous Windows | Dernier serveur, port, utilisateur et empreintes SSH approuvées. Le format de la version 1 est repris |
 | Stockage interne de DockPilot sous Android | Profil de connexion, empreintes SSH et, sur demande, identifiants chiffrés dans `ssh-v1.bin` |
 | `/opt/dockpilot/projects/<projet>/compose.yaml` | Projets créés avec DockPilot. Les projets détectés ailleurs continuent à utiliser leurs propres fichiers vérifiés |
-| `/opt/dockpilot/state/<projet>/` | Métadonnées dans `project.json` et dernière configuration sauvegardée dans `previous.json` lorsqu’elle existe. Protégez ce dossier, qui peut contenir des secrets |
+| `/opt/dockpilot/backups/` | Sauvegardes des données avant remplacement individuel |
+| `/opt/dockpilot/state/<projet>/` | Sauvegardes des migrations et actualisations du projet. Métadonnées dans `project.json` et dernière configuration sauvegardée dans `previous.json` lorsqu’elle existe. Protégez ce dossier, qui peut contenir des secrets |
 | `/var/lib/dockpilot-monitor/history.sqlite` | Base historique compatible avec le collecteur précédent |
 
 Pour remplacer le collecteur précédent, choisissez sa mise à jour dans **Paramètres**. Les scripts gérés par DockPilot sont remplacés par le binaire Rust et la base historique est réutilisée. En cas d’échec, vérifiez l’état du service et les fichiers avant de renouveler l’opération.

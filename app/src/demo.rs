@@ -359,10 +359,34 @@ impl Demo {
             spec["image"] = json!(to);
         }
         if p["action"] == "preview" {
-            return Ok(
-                json!({"target":target,"token":token,"immich":immich,"version":version,"images":images,
-                "envChanged":false,"warnings":["Démo · les images et les contrôles sont simulés."],"database":"","cache":false}),
-            );
+            let services: Vec<_> = self
+                .containers
+                .iter()
+                .filter(|c| c["project"] == name && c["state"] == "running")
+                .map(|c| &c["service"])
+                .collect();
+            let procedures = if immich && matches!(target, "v4.0.0" | "v4.0.1") {
+                let mut sources = vec![];
+                if !version.starts_with("v4.") {
+                    sources.push(json!({"tag":"v4.0.0",
+                        "url":"https://github.com/immich-app/immich/releases/tag/v4.0.0",
+                        "text":"## Breaking changes\nFurther, we also recommend mounting `/cache` inside the Immich server container now:\nFirst, update the `IMMICH_VERSION` in your `.env` file to `v4`:"}));
+                }
+                if target == "v4.0.1" {
+                    sources.push(json!({"tag":"v4.0.1",
+                        "url":"https://github.com/immich-app/immich/releases/tag/v4.0.1",
+                        "text":"Further, we forgot to mention a breaking change in the v4 release notes: We no longer support VectorChord `v0.3`, the minimum version is now `v0.4`."}));
+                }
+                json!({"repo":"immich-app/immich","sources":sources})
+            } else {
+                json!({"warning":"Démo hors ligne · pas de consignes intégrées pour cette version."})
+            };
+            return Ok(json!({
+                "target":target,"token":token,"immich":immich,"version":version,"images":images,
+                "envChanged":false,"yamlChanged":true,"database":"","cache":false,"procedures":procedures,
+                "warnings":["Démo · extraits hors ligne et sauvegarde simulée."],
+                "dataBackup":{"count":services.len() * 2, "skipped":0, "bytes":12*GIB, "free":86*GIB, "services":services}
+            }));
         }
         ensure!(
             p["action"] == "apply"
@@ -384,7 +408,10 @@ impl Demo {
                 self.next += 1;
             }
         }
-        Ok(json!({"message":"Démo · migration simulée. Aucun serveur n’a été modifié."}))
+        Ok(
+            json!({"message":"Démo · migration et sauvegarde simulées. Aucun serveur n’a été modifié.",
+            "backup":format!("/opt/dockpilot/state/{name}/migration-demo-{target}")}),
+        )
     }
 
     fn container(&mut self, op: &str, p: &Value, now: i64) -> Result<Value> {

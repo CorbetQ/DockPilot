@@ -1,4 +1,6 @@
+mod archive;
 mod migration;
+pub(super) mod safety;
 
 use super::*;
 use fs2::FileExt;
@@ -469,7 +471,7 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
         );
         serde_json::from_value(previous["contents"].clone()).context("Sauvegarde illisible.")?
     } else {
-        req.contents
+        req.contents.clone()
     };
     project.validate(name, &desired)?;
     if !new && project.contents != desired {
@@ -478,36 +480,57 @@ pub(super) fn handle(op: &str, p: &Value, root: &Path) -> Result<Value> {
             &json!({"files":req.files,"contents":project.contents}),
         )?;
     }
-    let mut changed = vec![];
-    let result = (|| -> Result<()> {
-        for (i, f) in project.files.iter().enumerate() {
-            let original = project.contents.get(i).map(String::as_str);
-            if original != Some(desired[i].as_str()) {
-                write_file(f, &desired[i], original)?;
-                changed.push(i);
+    let apply = |mut guard: Option<&mut safety::Suspension<'_>>| -> Result<()> {
+        let mut changed = vec![];
+        let result = (|| -> Result<()> {
+            for (i, f) in project.files.iter().enumerate() {
+                let original = project.contents.get(i).map(String::as_str);
+                if original != Some(desired[i].as_str()) {
+                    write_file(f, &desired[i], original)?;
+                    changed.push(i);
+                }
             }
+            save_json(&manifest, &descriptor)?;
+            if action == "update" {
+                project.run(name, &["pull", "--ignore-buildable"])?;
+                guard.as_mut().context("Sauvegarde manquante.")?.handoff();
+            }
+            project.run(name, &["up", "-d"])?;
+            Ok(())
+        })();
+        if result.is_err() && !new && !changed.is_empty() {
+            for i in changed {
+                write_file(&project.files[i], &project.contents[i], Some(&desired[i])).context(
+                    "Restauration incomplète. Vérifiez les fichiers et la sauvegarde du projet.",
+                )?;
+            }
+            bail!(
+                "Échec du déploiement. Fichiers restaurés. Vérifiez les services avant de réessayer."
+            );
         }
-        save_json(&manifest, &descriptor)?;
-        if action == "update" {
-            project.run(name, &["pull", "--ignore-buildable"])?;
-        }
-        project.run(name, &["up", "-d"])?;
-        Ok(())
-    })();
-    if result.is_err() && !new && !changed.is_empty() {
-        for i in changed {
-            write_file(&project.files[i], &project.contents[i], Some(&desired[i])).context(
-                "Restauration incomplète. Vérifiez les fichiers et la sauvegarde du projet.",
-            )?;
-        }
-        bail!(
-            "Échec du déploiement. Fichiers restaurés. Vérifiez les services avant de réessayer."
-        );
+        result
+    };
+    if action == "update" {
+        let env = migration::dotenv(&project)?;
+        let model = migration::model(&project, name, None)?;
+        let group = safety::Group::prepare(name, &model, &state)?;
+        return group.protect(&state, &project, env.as_deref(), &[], |saved, guard| {
+            ensure!(
+                Project::load(&req, root, &manifest)? == project
+                    && migration::dotenv(&project)? == env
+                    && migration::model(&project, name, None)? == model,
+                "Le projet a changé pendant la sauvegarde."
+            );
+            apply(Some(guard))?;
+            Ok(json!(format!(
+                "Images actualisées et projet déployé. Sauvegarde dans {}.",
+                saved.display()
+            )))
+        });
     }
-    result?;
+    apply(None)?;
     Ok(json!(match action {
         "restore" => "Sauvegarde restaurée et déployée.",
-        "update" => "Images actualisées et projet déployé.",
         _ => "Projet déployé.",
     }))
 }

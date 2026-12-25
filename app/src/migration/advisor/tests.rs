@@ -1,5 +1,10 @@
 use super::{Topic::*, *};
 
+fn plan(immich: bool, target: &str, notes: &str) -> Result<Vec<Step>, &'static str> {
+    validate(notes)?;
+    Ok(analyse(immich, target, &Default::default(), notes))
+}
+
 #[test]
 fn learns_from_examples_in_both_languages() {
     for (line, expected) in [
@@ -102,5 +107,27 @@ fn explicit_prerequisites_are_never_deferred_to_the_final_check() {
     ] {
         let steps = plan(false, "2.0.0", line).unwrap();
         assert!(steps.iter().any(|s| !s.after && s.lines == [1]), "{line}");
+    }
+}
+
+#[test]
+fn recognizes_excerpts_from_markdown_guides_and_keeps_shell_commands_manual() {
+    for (line, expected) in [
+        ("## Breaking changes", Path),
+        ("You can only upgrade one major version at a time.", Path),
+        ("# Update to a newer version", Path),
+        (
+            "Further, we also recommend mounting `/cache` inside the Immich server container now:",
+            Storage,
+        ),
+        (
+            "First, update the `IMMICH_VERSION` in your `.env` file to `v4`:",
+            Config,
+        ),
+        ("## Upgrading to a newer Postgres version", Database),
+        ("docker compose pull && docker compose up -d", Manual),
+        ("- IMMICH_VERSION=v3", Manual),
+    ] {
+        assert_eq!(model::classify(line), expected, "{line}");
     }
 }

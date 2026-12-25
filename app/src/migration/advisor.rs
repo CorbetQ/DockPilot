@@ -1,4 +1,4 @@
-//! Local preparation only. Pasted notes are untrusted and cannot become commands,
+//! Local preparation only. Imported and pasted notes are untrusted and cannot become commands,
 //! image tags, permissions, or even display text in a generated step.
 mod model;
 
@@ -59,12 +59,12 @@ impl Topic {
                 "Consultez les prérequis de l’éditeur. Si un palier est obligatoire, déployez-le d’abord, contrôlez son état puis préparez le suivant.",
             ),
             Backup if immich_v4 => (
-                "Sauvegarder la photothèque et la base",
-                "Conservez hors du projet une copie des médias, un export PostgreSQL et les fichiers Compose et .env. Vérifiez que vous savez les restaurer ensemble.",
+                "Vérifier la couverture de la sauvegarde",
+                "Repérez les médias et bases externes à sauvegarder séparément. Gardez aussi une copie hors serveur et un export PostgreSQL pour pouvoir restaurer la photothèque.",
             ),
             Backup => (
-                "Tester la restauration",
-                "Sauvegardez les données, les bases et la configuration en dehors du projet. Restaurer les fichiers Compose ne rétablit pas les données migrées.",
+                "Vérifier la couverture de la sauvegarde",
+                "Prévoyez une copie séparée des données externes. Vérifiez que vous savez restaurer les données et la configuration ensemble.",
             ),
             Database if immich_v4 => (
                 "Vérifier VectorChord 0.4 ou plus récent",
@@ -114,13 +114,22 @@ impl Topic {
     }
 }
 
-pub(super) fn plan(immich_v4: bool, target: &str, notes: &str) -> Result<Vec<Step>, &'static str> {
-    use Topic::*;
+pub(super) fn validate(notes: &str) -> Result<(), &'static str> {
     if notes.len() > MAX_BYTES || notes.lines().count() > MAX_LINES {
         return Err(
             "Notes trop longues. Limitez le texte à 32 Kio et 512 lignes, sans omettre les prérequis.",
         );
     }
+    Ok(())
+}
+
+pub(super) fn analyse(
+    immich_v4: bool,
+    target: &str,
+    procedure: &super::Procedure,
+    notes: &str,
+) -> Vec<Step> {
+    use Topic::*;
     let mut tasks = BTreeMap::<Topic, Vec<usize>>::new();
     for topic in [Path, Backup, Test] {
         tasks.entry(topic).or_default();
@@ -130,7 +139,7 @@ pub(super) fn plan(immich_v4: bool, target: &str, notes: &str) -> Result<Vec<Ste
             tasks.entry(topic).or_default();
         }
     }
-    for (index, line) in notes.lines().enumerate() {
+    for (index, (_, _, line)) in procedure.lines(notes).enumerate() {
         let line = line.trim();
         if !line.is_empty() {
             tasks
@@ -139,7 +148,7 @@ pub(super) fn plan(immich_v4: bool, target: &str, notes: &str) -> Result<Vec<Ste
                 .push(index + 1);
         }
     }
-    Ok(tasks
+    tasks
         .into_iter()
         .map(|(topic, lines)| {
             let (title, detail) = topic.guidance(immich_v4, target);
@@ -150,7 +159,7 @@ pub(super) fn plan(immich_v4: bool, target: &str, notes: &str) -> Result<Vec<Ste
                 after: topic == Test,
             }
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]

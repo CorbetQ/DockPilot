@@ -235,15 +235,11 @@ pub(super) fn lock(changes: &[Change]) -> Result<Vec<UnixListener>> {
     let mut locks = Vec::new();
     for c in changes {
         let tag = updates::reference(&c.to)?;
-        for key in [
-            format!("dockpilot-update-{}", c.id),
-            format!("dockpilot-tag-{:x}", Sha256::digest(tag.as_bytes())),
-        ] {
-            locks.push(
-                UnixListener::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
-                    .context("Une autre mise à jour est déjà en cours. Réessayez plus tard.")?,
-            );
-        }
+        let key = format!("dockpilot-tag-{:x}", Sha256::digest(tag.as_bytes()));
+        locks.push(
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(key.as_bytes())?)
+                .context("Une autre mise à jour est déjà en cours. Réessayez plus tard.")?,
+        );
     }
     Ok(locks)
 }
@@ -286,10 +282,19 @@ impl Change {
     }
 }
 
-pub(super) fn recheck(name: &str, changes: &[Change], model: &Value) -> Result<()> {
+pub(super) fn recheck(name: &str, changes: &[Change], model: &Value, stopped: bool) -> Result<()> {
     let rows = engine("GET", "/containers/json?all=1", None, 10)?;
     for change in changes {
-        let info = active(name, &change.service, &rows)?;
+        let info = if stopped {
+            let current = inspect(&change.id)?;
+            ensure!(
+                current["State"]["Status"] == "exited" && current["State"]["Running"] == false,
+                STALE
+            );
+            current
+        } else {
+            active(name, &change.service, &rows)?
+        };
         ensure!(
             info["Id"] == change.id
                 && info["Image"] == change.image

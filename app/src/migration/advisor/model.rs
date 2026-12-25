@@ -9,6 +9,7 @@ const TRAINING: &[(Topic, &[&str])] = &[
     (Path, &[
         "version intermédiaire obligatoire", "palier de mise à jour", "passer d’abord par la version", "installer la version précédente", "paliers", "ne sautez aucune version majeure",
         "intermediate release required", "upgrade to this version first", "upgrade path", "minimum supported version", "breaking changes",
+        "only upgrade one major version at a time", "update to a newer version", "upgrading to the next version", "une seule version majeure à la fois",
     ]),
     (Backup, &[
         "sauvegarde", "sauvegarder", "sauvegarder les données", "sauvegarde complète de la base de données", "sauvegardez vos fichiers", "tester la restauration", "copie de secours",
@@ -17,14 +18,17 @@ const TRAINING: &[(Topic, &[&str])] = &[
     (Database, &[
         "migration du schéma", "base de données", "extension PostgreSQL", "mettre à jour VectorChord", "réindexer la base", "migrer vers PostgreSQL",
         "upgrade postgres", "database extension version", "database migration", "schema changes", "SQL migrations", "mysql", "rebuild indexes", "database engine",
+        "upgrading to a newer postgres version", "postgresql image update", "VectorChord version", "mettre à jour l’image postgres",
     ]),
     (Storage, &[
         "monter le répertoire cache", "volume persistant", "chemin de stockage", "espace disque libre", "permissions des dossiers",
         "mount cache directory", "bind mount", "persistent volumes", "storage path", "free disk space", "folder permissions",
+        "mounting cache inside the immich server container", "configure cache location", "persister les fichiers du conteneur",
     ]),
     (Config, &[
         "variables d’environnement", "fichier de configuration", "modifiez le fichier env", "nouveau paramètre", "changer les réglages",
         "update the env file", "environment variables", "edit the compose yaml file", "rename configuration keys", "config settings",
+        "update IMMICH_VERSION in the env file", "deprecated configuration options", "removed environment settings", "options de configuration obsolètes",
     ]),
     (Clients, &[
         "versions compatibles", "applications mobiles", "mettre à jour les clients", "compatibilité des dépendances", "changements API",

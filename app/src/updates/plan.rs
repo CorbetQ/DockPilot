@@ -94,7 +94,7 @@ fn describe(steps: &[Step]) -> String {
     if steps.iter().any(|step| step.project.is_empty()) {
         text.push_str("\nPour un service autonome, l’ancien conteneur reste arrêté en sauvegarde.");
     }
-    text.push_str("\n\nSauvegardez vos données. Les volumes sont réutilisés et une migration peut modifier leur contenu. Les fichiers hors volume ne sont pas repris.");
+    text.push_str("\n\nAvant chaque remplacement, DockPilot sauvegarde les volumes locaux et montages accessibles en écriture du conteneur. Le service reste arrêté pendant la copie sur le serveur. Prévoyez une copie séparée des bases externes et des fichiers hors volume.");
     text
 }
 
