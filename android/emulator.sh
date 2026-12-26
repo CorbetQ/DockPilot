@@ -25,6 +25,10 @@ if [[ ! -w /dev/kvm && "${GITHUB_ACTIONS:-}" == true ]]; then
   sudo chown "$(id -un)" /dev/kvm
 fi
 if [[ "${1:-}" != --upgrade ]]; then
+if ! command -v convert >/dev/null && [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends imagemagick
+fi
 keytool -genkeypair -keystore test.p12 -alias emulator -keyalg RSA -validity 2 \
   -storepass android -dname "CN=Emulator"
 "$tools/apksigner" sign --ks test.p12 --ks-pass pass:android --out test.apk unsigned.apk
@@ -81,6 +85,9 @@ adb shell input keyevent 82
 adb shell wm size 1080x2340
 adb shell wm density 440
 adb shell wm dismiss-keyguard
+# sys.boot_completed can precede the launcher's first usable frame. Give
+# Android time to finish its cold boot before starting the translated APK.
+sleep 15
 if [[ "${1:-}" == --upgrade ]]; then
   if [[ -s "$RUNNER_TEMP/previous.apk" ]]; then
     timeout 60 adb install "$RUNNER_TEMP/previous.apk"
@@ -107,19 +114,24 @@ timeout 45 adb shell am start -n com.corbetq.dockpilot/android.app.NativeActivit
 # The splash screen also has a live process, so wait for the real app window.
 wait_for_activity 115
 sleep 5
-adb exec-out screencap -p > login.png
+# Assert on the archived frame itself. A second, raw screencap can capture a
+# different display state and its buffer layout depends on the system image.
+capture_frame() {
+  local dimensions
+  adb exec-out screencap -p > "$1.png"
+  dimensions=$(identify -format '%wx%h' "$1.png")
+  [[ "$dimensions" == 1080x2340 ]] || { echo "Dimensions inattendues : $dimensions" >&2; return 1; }
+  convert "$1.png" -depth 8 "rgba:$RUNNER_TEMP/$2.raw"
+}
+capture_frame login login
 adb shell pidof com.corbetq.dockpilot
-# Compare the middle of both frames, excluding system bars and their clock.
-# Android screencap without -p produces raw pixels with a short header.
-adb exec-out screencap > "$RUNNER_TEMP/login.raw"
 # Pixel cutouts and Android 15 navigation modes change the safe area.
 # Measure the real content and active tab in this 1080 x 2340, 440 dpi AVD.
 read -r top tab < <(python3 - "$RUNNER_TEMP/login.raw" <<'PYTHON'
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-w, h = struct.unpack_from("<II", data)
-assert (w, h) == (1080, 2340)
-pixels = data[-w*h*4:]
+import sys
+pixels = open(sys.argv[1], "rb").read()
+w, h = 1080, 2340
+assert len(pixels) == w*h*4, "Invalid RGBA frame"
 def rows(x, color):
     def matches(offset):
         return all(abs(a - b) <= 2 for a,b in zip(pixels[offset:offset+3], color))
@@ -127,6 +139,8 @@ def rows(x, color):
 content = rows(5, (246,248,252))
 # First launch selects the observer tab on the right.
 active = rows(922, (236,242,255))
+assert content, "Login background not found"
+print(f"System bars: {content[0]} px top, {h-1-content[-1]} px bottom", file=sys.stderr)
 assert content[0] >= 40 and content[-1] < h-20, "No reserved area for system bars"
 assert len(active) > 40, "Account selector not found"
 print(content[0], active[len(active)//2])
@@ -135,8 +149,7 @@ PYTHON
 header=$((top + 82))
 adb shell input tap 540 "$tab"
 sleep 2
-adb exec-out screencap -p > standard-root.png
-adb exec-out screencap > "$RUNNER_TEMP/standard.raw"
+capture_frame standard-root standard
 # Verify the real soft keyboard on the disposable AVD even when the runner
 # reports a hardware keyboard. Do not query or submit credentials here.
 adb shell settings put secure show_ime_with_hard_keyboard 1
@@ -171,8 +184,7 @@ adb shell input keyevent KEYCODE_BACK
 wait_for_keyboard false
 adb shell input tap 810 "$header"
 sleep 3
-adb exec-out screencap -p > dashboard.png
-adb exec-out screencap > "$RUNNER_TEMP/dashboard.raw"
+capture_frame dashboard dashboard
 size=$(stat -c %s "$RUNNER_TEMP/login.raw")
 test "$size" -gt 1000000
 test "$size" -eq "$(stat -c %s "$RUNNER_TEMP/dashboard.raw")"
