@@ -89,7 +89,9 @@ fn auditable(op: &str, p: &V) -> bool {
         "collector" => p["action"] != "status",
         "composeMigrate" => p["action"] == "apply",
         "composeApply" => p["action"] != "validate",
-        "action" | "recreate" | "updateContainer" | "sshRootSet" | "recovery" => true,
+        "action" | "recreate" | "updateContainer" | "sshRootSet" | "apiInstall" | "recovery" => {
+            true
+        }
         _ => false,
     }
 }

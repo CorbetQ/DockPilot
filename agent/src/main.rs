@@ -1,3 +1,4 @@
+mod api;
 mod docker;
 mod guard;
 mod monitor;
@@ -19,6 +20,10 @@ fn dispatch() -> Result<Value> {
     let input: Value = serde_json::from_slice(&buffer)?;
     let op = input["op"].as_str().unwrap_or_default();
     let payload = &input["payload"];
+    if std::env::args().nth(1).as_deref() == Some("--api-observe") {
+        ensure!(dockpilot_api::allows(op, payload), "Requête API interdite.");
+        return observe::handle(op, payload);
+    }
     if std::env::args().nth(1).as_deref() == Some("--observe") {
         return observe::handle(op, payload);
     }
@@ -36,6 +41,7 @@ fn dispatch() -> Result<Value> {
         );
     }
     guard::track(&input, op, payload, || match op {
+        "apiInstall" => api::provision(payload),
         "operations" => guard::handle(payload),
         "incidents" => guard::incidents(),
         "sshRootStatus" | "sshRootSet" => ssh_root::handle(op, payload),
@@ -50,6 +56,11 @@ fn dispatch() -> Result<Value> {
     })
 }
 fn main() -> Result<()> {
+    if let Some(cmd) = std::env::args().nth(1)
+        && cmd.starts_with("api-")
+    {
+        return api::cli(&cmd);
+    }
     if std::env::args().nth(1).as_deref() == Some("watch") {
         return guard::tick();
     }

@@ -13,8 +13,16 @@ mod alerts;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(all(test, not(target_os = "android")))]
+#[path = "android/biometric/approval.rs"]
+mod android_approval;
+#[cfg(all(test, not(target_os = "android")))]
 #[path = "android/insets.rs"]
 mod android_insets;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/keyboard.rs"]
+mod android_keyboard;
+mod api_login;
+mod approval;
 mod dashboard;
 mod demo;
 mod details;
@@ -105,6 +113,7 @@ impl Login {
     }
 }
 enum Event {
+    Api(Result<remote::api::Outcome, String>),
     Verify(String, mpsc::Sender<bool>),
     Connected(Result<Arc<remote::Remote>, String>),
     Output(u64, Option<Vec<u8>>),
@@ -164,6 +173,7 @@ struct Session {
     recovery: V,
     ops: operations::Panel,
     ssh_root: V,
+    api_setup: api_login::Setup,
     polls: HashMap<Op, Instant>,
     pending: HashMap<Op, u64>,
     next: u64,
@@ -192,6 +202,10 @@ struct Pilot {
     rx: mpsc::Receiver<Event>,
     ctx: Context,
     form: Login,
+    api: api_login::Form,
+    approval: Option<approval::Pending>,
+    #[cfg(windows)]
+    hwnd: isize,
     #[cfg(target_os = "android")]
     vault: vault::Vault,
     verify: Option<(String, mpsc::Sender<bool>)>,
@@ -210,6 +224,7 @@ fn mutating(op: Op) -> bool {
             | "operations"
             | "updateContainer"
             | "sshRootSet"
+            | "apiInstall"
     )
 }
 fn new_bus() -> (mpsc::Sender<Event>, mpsc::Receiver<Event>) {
@@ -235,6 +250,10 @@ impl Pilot {
             dark,
             verify: None,
             form: Login::load(),
+            api: api_login::Form::default(),
+            approval: None,
+            #[cfg(windows)]
+            hwnd: 0,
             #[cfg(target_os = "android")]
             vault: vault::Vault::new(),
             state: Session {
@@ -331,6 +350,9 @@ impl Pilot {
         });
     }
     fn logout(&mut self, reason: &str) {
+        self.approval = None;
+        let api = self.on_api();
+        self.api = api_login::Form::default();
         #[cfg(target_os = "android")]
         {
             self.state.monitor.stop(!reason.is_empty());
@@ -348,6 +370,9 @@ impl Pilot {
         };
         self.form.clear_credentials();
         self.form = Login::load();
+        if api {
+            self.open_api();
+        }
         self.form.error = reason.to_owned();
         self.ctx.memory_mut(|m| m.data.clear());
     }
@@ -429,6 +454,23 @@ impl Pilot {
         });
     }
     fn call(&mut self, op: Op, p: V) {
+        if !self.demo() && approval::required(op, &p) {
+            if !matches!(op, "forgetLogin" | "removeCopy")
+                && self.state.remote.as_ref().is_none_or(|r| r.is_observer())
+            {
+                self.notify("Lecture seule. Connectez-vous en administration SSH.", true);
+                return;
+            }
+            if self.busy() {
+                self.notify("Une opération est déjà en cours.", true);
+                return;
+            }
+            self.request_approval(approval::Intent::Operation(op, p));
+            return;
+        }
+        self.dispatch_approved(op, p)
+    }
+    fn dispatch_approved(&mut self, op: Op, p: V) {
         if mutating(op) && self.busy() {
             self.notify("Une opération est déjà en cours.", true);
             return;
@@ -439,6 +481,15 @@ impl Pilot {
         }
         if op == "changeLogin" {
             self.logout("");
+            self.api = api_login::Form::default();
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if op == "removeCopy" {
+            match android::remove_copy(&p) {
+                Ok(()) => self.notify("Copie locale supprimée.", false),
+                Err(message) => self.notify(message, true),
+            }
             return;
         }
         #[cfg(target_os = "android")]
@@ -601,6 +652,7 @@ impl Pilot {
             }
         };
         match op {
+            "apiInstall" => self.api_installed(v),
             "operations" => {
                 st.ops.status = v.clone();
                 st.ops.data = v;
@@ -661,6 +713,7 @@ impl Pilot {
         for _ in 0..400 {
             let Ok(ev) = self.rx.try_recv() else { break };
             match ev {
+                Event::Api(r) => self.api_result(r),
                 Event::Connected(r) => {
                     self.form.loading = false;
                     self.verify = None;
@@ -694,7 +747,9 @@ impl Pilot {
         }
         if self.state.remote.as_ref().is_some_and(|r| r.is_closed()) {
             let expired = self.state.remote.as_ref().is_some_and(|r| r.expired());
-            self.logout(if expired {
+            self.logout(if self.on_api() {
+                "Session API expirée ou révoquée. Reconnectez-vous."
+            } else if expired {
                 remote::EXPIRED
             } else {
                 "Connexion SSH interrompue. Reconnectez-vous pour vérifier l’état réel du serveur."
@@ -883,7 +938,9 @@ impl eframe::App for Pilot {
         #[cfg(target_os = "android")]
         {
             android::fit_screen(_ctx, input);
-            self.vault.observe_focus(input);
+            if self.approval.is_none() {
+                self.vault.observe_focus(input);
+            }
         }
         if !input.focused
             || input
@@ -891,6 +948,7 @@ impl eframe::App for Pilot {
                 .iter()
                 .any(|e| matches!(e, egui::Event::WindowFocused(false)))
         {
+            self.state.api_setup.conceal();
             self.form.show = false;
             if let Some(drawer) = &mut self.state.drawer {
                 drawer.reveal = false;
@@ -903,7 +961,15 @@ impl eframe::App for Pilot {
             }
         }
     }
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            self.hwnd = match _frame.window_handle().map(|w| w.as_raw()) {
+                Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+                _ => 0,
+            };
+        }
         self.draw(ctx)
     }
     fn on_exit(&mut self, #[cfg(not(windows))] _: Option<&eframe::glow::Context>) {
@@ -926,6 +992,10 @@ impl eframe::App for Pilot {
 impl Pilot {
     fn draw(&mut self, ctx: &Context) {
         self.process();
+        self.state.api_setup.expire();
+        if self.approval_gate(ctx, Theme::new(self.dark)) {
+            return;
+        }
         if let Some(remote) = self.state.remote.as_ref()
             && ctx.input(|i| {
                 i.focused
@@ -956,6 +1026,8 @@ impl Pilot {
             } else {
                 self.workspace(ctx, t)
             }
+        } else if self.api.open {
+            self.api_login_ui(ctx, t);
         } else if cfg!(target_os = "android") || phone {
             self.phone_login(ctx, t)
         } else {

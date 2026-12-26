@@ -1313,7 +1313,11 @@ impl Pilot {
                 if demo {
                     "Connexion simulée"
                 } else {
-                    "Connexion SSH"
+                    if self.on_api() {
+                        "API HTTPS"
+                    } else {
+                        "Connexion SSH"
+                    }
                 },
             );
             for (title, value) in [
@@ -1328,7 +1332,14 @@ impl Pilot {
                         self.form.access.label()
                     },
                 ),
-                ("Port SSH", if demo { "22" } else { &self.form.port }),
+                (
+                    if self.on_api() {
+                        "Port HTTPS"
+                    } else {
+                        "Port SSH"
+                    },
+                    if demo { "22" } else { &self.form.port },
+                ),
                 ("Système", s(&inv["os"])),
                 ("Docker Engine", s(&inv["engine"])),
                 ("Docker Compose", s(&inv["compose"])),
@@ -1364,6 +1375,7 @@ impl Pilot {
                 None,
             );
         });
+        self.api_settings(ui, t);
         self.ssh_root_settings(ui, t);
         self.operations_ui(ui, t);
         #[cfg(target_os = "android")]

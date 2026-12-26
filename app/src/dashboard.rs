@@ -1482,7 +1482,11 @@ impl Pilot {
                 if self.demo() {
                     "Connexion simulée"
                 } else {
-                    "Connexion SSH"
+                    if self.on_api() {
+                        "API HTTPS"
+                    } else {
+                        "Connexion SSH"
+                    }
                 },
             );
             for (k, v) in [
@@ -1496,7 +1500,11 @@ impl Pilot {
                     ),
                 ),
                 (
-                    "Port SSH",
+                    if self.on_api() {
+                        "Port HTTPS"
+                    } else {
+                        "Port SSH"
+                    },
                     if self.demo() {
                         "22".into()
                     } else {
@@ -1522,6 +1530,7 @@ impl Pilot {
             self.account_settings(ui);
             logout = btn(ui, "Déconnexion");
         });
+        self.api_settings(ui, t);
         self.ssh_root_settings(ui, t);
         self.operations_ui(ui, t);
         #[cfg(target_os = "android")]

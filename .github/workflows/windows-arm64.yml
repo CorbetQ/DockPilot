@@ -1,9 +1,9 @@
 name: DockPilot Windows et Android ARM64
 on:
   push:
-    branches: [main]
+    branches: [main, 'validation/**']
     tags: ['**']
-    paths: ['Cargo.*', 'app/**', 'agent/**', 'android/**', 'README.md', 'assets/**', '.github/workflows/windows-arm64.yml']
+    paths: ['Cargo.*', 'app/**', 'api/**', 'agent/**', 'android/**', 'README.md', 'assets/**', '.github/workflows/windows-arm64.yml']
   workflow_dispatch:
 
 permissions:
@@ -37,7 +37,7 @@ jobs:
           "$RUNNER_TEMP/$tool/cargo-audit" audit
   agent:
     needs: preflight
-    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/validation/'))
     strategy:
       matrix:
         include:
@@ -54,7 +54,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools
           rustup toolchain install 1.101.0 --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
-          cargo +1.101.0 test --locked -p dockpilot-agent
+          cargo +1.101.0 test --locked -p dockpilot-agent -p dockpilot-api
           cargo +1.101.0 build --release --locked -p dockpilot-agent --target ${{ matrix.arch }}-unknown-linux-musl
           cp target/${{ matrix.arch }}-unknown-linux-musl/release/dockpilot-agent dockpilot-agent-${{ matrix.arch }}
           file dockpilot-agent-${{ matrix.arch }}
@@ -68,7 +68,7 @@ jobs:
 
   desktop:
     needs: agent
-    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    if: github.event.deleted != true && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/validation/'))
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,6 +181,7 @@ jobs:
           retention-days: 2
 
   apk:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     name: Signer et vérifier Android ARM64
     runs-on: ubuntu-24.04
     needs: android

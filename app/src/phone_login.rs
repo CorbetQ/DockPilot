@@ -6,7 +6,31 @@ use zeroize::Zeroize;
 const HELP_NETWORK: &str = "Indiquez l’adresse IP de votre serveur Linux et un compte autorisé à gérer Docker. Privilégiez une clé SSH. Le port Docker n’a pas besoin d’être exposé.";
 const HELP_TRUST: &str = "Vérifiez l’empreinte sur le serveur avant d’accepter la première connexion. Sélectionnez « Standard puis root » si le serveur refuse une connexion directe de root.";
 
-fn entry(ui: &mut Ui, title: &str, value: &mut String, hint: &str, hidden: bool) -> Response {
+// Reveal the active field as the IME changes the visible area. Repeating
+// this every frame would undo a user's drag to another field lower down.
+fn reveal_input(field: &Response) {
+    if !field.has_focus() {
+        return;
+    }
+    let area = field.ctx.content_rect();
+    let changed = field.ctx.data_mut(|data| {
+        let id = field.id.with("last-visible-area");
+        let previous = data.get_temp::<Rect>(id);
+        data.insert_temp(id, area);
+        previous != Some(area)
+    });
+    if changed || field.gained_focus() {
+        field.scroll_to_me(None);
+    }
+}
+
+pub(super) fn entry(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut String,
+    hint: &str,
+    hidden: bool,
+) -> Response {
     ui.label(RichText::new(title).font(font(13., true)));
     let field = ui.add(
         TextEdit::singleline(value)
@@ -16,14 +40,13 @@ fn entry(ui: &mut Ui, title: &str, value: &mut String, hint: &str, hidden: bool)
             .desired_width(f32::INFINITY)
             .id_salt(title),
     );
-    if field.has_focus() {
-        field.scroll_to_me(None);
-    }
+    reveal_input(&field);
     field
 }
 
 impl Pilot {
     pub(super) fn phone_login(&mut self, ctx: &Context, t: Theme) {
+        let mut api = false;
         let mut connect = false;
         let mut demo = false;
         #[cfg(target_os = "android")]
@@ -51,7 +74,10 @@ impl Pilot {
             .frame(Frame::new().fill(t.bg))
             .show(ctx, |ui| {
                 let bounds = ctx.content_rect().shrink2(vec2(16., 0.));
-                let small = bounds.height() < 735.;
+                // Only the scroll area follows IME insets. Keep decoration
+                // breakpoints stable so tapping a field doesn't move it twice.
+                let layout_height = ctx.viewport_rect().height();
+                let small = layout_height < 735.;
                 let w = bounds.width().min(456.);
                 let mut view = child(
                     ui,
@@ -87,7 +113,7 @@ impl Pilot {
                             if !self.vault.error.is_empty() {ui.colored_label(t.primary, &self.vault.error);}
                         }
                         if !small && form.access == access::Mode::Direct && !saved {
-                            let compact = bounds.height() < 785.;
+                            let compact = layout_height < 785.;
                             let banner = ui.allocate_space(vec2(w, if compact {76.} else {123.})).1;
                             ui.painter().rect_filled(
                                 banner,
@@ -116,8 +142,12 @@ impl Pilot {
                             ui.spacing_mut().item_spacing = vec2(8., 8.);
                             ui.spacing_mut().interact_size.y = 48.;
                             ui.horizontal_wrapped(|ui|{
-                                heading(ui, "Connexion SSH");
+                                // Leave all three controls on one line on 320-point phones.
+                                // A wrapped header would push the account selector down.
+                                let compact = ui.available_width() < 285.;
+                                heading(ui, if compact {"Accès SSH"} else {"Connexion SSH"});
                                 if ui.add_enabled(!form.loading,Button::new("Profils")).clicked(){form.open_profiles();}
+                                api=ui.add_enabled(!form.loading,Button::new("API").min_size(vec2(48.,48.))).clicked();
                             });
                             ui.add_enabled_ui(!form.loading, |ui| {
                                 let access = ui.allocate_space(vec2(ui.available_width(), 48.)).1;
@@ -258,7 +288,7 @@ impl Pilot {
                                             let secret = ui.add(TextEdit::singleline(&mut form.admin_password)
                                                 .id_salt("elevated-secret").password(true).margin(Margin::symmetric(10,12))
                                                 .desired_width((ui.available_width()-extra-20.).max(60.)));
-                                            if secret.has_focus() {secret.scroll_to_me(None);}
+                                            reveal_input(&secret);
                                             connect |= secret.lost_focus() && ctx.input(|i|i.key_pressed(Key::Enter));
                                             #[cfg(target_os = "android")]
                                             if btn(ui,"Coller") && let Some(password) = android::paste() {
@@ -296,6 +326,10 @@ impl Pilot {
                         ui.add_space(16.);
                     });
             });
+        if api {
+            self.open_api();
+            return;
+        }
         #[cfg(target_os = "android")]
         if forget {
             self.ask_forget();

@@ -423,7 +423,9 @@ impl Pilot {
         centered(ui,center+vec2(0.,171.),"vos conteneurs depuis un seul endroit.",14.,ink,false);
         centered(ui,pane.center_bottom()-vec2(0.,32.),"Connexion SSH chiffrée",12.,ink,true);
         let a=box_at(r,48.,(r.height()-530.)*0.5,r.width()*0.51-97.,530.);
-        let w=a.width();let f=&mut self.form;
+        let w=a.width();
+        if !self.form.loading && ui.put(box_at(a,w-181.,-4.,54.,33.),Button::new("API")).clicked(){self.open_api();return;}
+        let f=&mut self.form;
         ui.painter().circle_filled(at(a,5.,12.),4.,GREEN);
         label(ui,at(a,18.,12.),"CONNEXION SSH",11.,t.primary,true);
         if !f.loading && ui.put(box_at(a,w-122.,-4.,122.,33.),Button::new("Profils SSH")).clicked(){f.open_profiles();}

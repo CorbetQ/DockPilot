@@ -1,4 +1,4 @@
-//! Android monitoring follows a live, explicitly selected SSH session.
+//! Android monitoring follows a live, explicitly selected SSH or API session.
 //! The rendering loop may be suspended while the foreground service runs.
 use super::{
     alerts::{Alert, Preferences, Rules},
@@ -187,7 +187,7 @@ fn finish(stopped: &AtomicBool, lost: bool) {
         if lost && android::monitoring_active() {
             android::notify(
                 9,
-                "Connexion SSH perdue",
+                "Connexion au serveur perdue",
                 "Surveillance arrêtée. Reconnectez-vous au serveur pour la relancer.",
             );
         }
@@ -400,7 +400,7 @@ impl Pilot {
             }
             if !admin {
                 ui.label(if demo{"La démo envoie une alerte de test sans contacter de serveur."}
-                else{"Relevés toutes les 30 s pendant cette session SSH, même en arrière-plan. Fermer l’application ou perdre la connexion arrête le suivi."});
+                else{"Relevés toutes les 30 s pendant cette session, même en arrière-plan. Fermer l’application ou perdre la connexion arrête le suivi."});
                 if !allowed {
                     ui.label("Après autorisation, activez le suivi ici.");
                 }
@@ -461,6 +461,6 @@ impl Pilot {
             }
         });
         ui.add_space(12.);
-        android::local_copies(ui, t, demo);
+        android::local_copies(ui, t, self);
     }
 }

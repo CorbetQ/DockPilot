@@ -137,6 +137,38 @@ adb shell input tap 540 "$tab"
 sleep 2
 adb exec-out screencap -p > standard-root.png
 adb exec-out screencap > "$RUNNER_TEMP/standard.raw"
+# Verify the real soft keyboard on the disposable AVD even when the runner
+# reports a hardware keyboard. Do not query or submit credentials here.
+adb shell settings put secure show_ime_with_hard_keyboard 1
+wait_for_keyboard() {
+  local deadline=$((SECONDS + 18))
+  # On Android 15 the input-method service's mInputShown flag can reflect
+  # only a pending request. Inspect the actual IME inset on the AVD display.
+  local pattern="InsetsSource id=.* type=ime .* visible=$1 "
+  until timeout 5 adb shell dumpsys window displays | grep -E "$pattern" >/dev/null; do
+    if ((SECONDS >= deadline)); then
+      echo "Visibilité attendue du clavier Android non atteinte ($1)." >&2
+      return 1
+    fi
+    sleep 0.4
+  done
+  # A single positive frame does not catch an IME dismissed by adjustResize.
+  sleep 1
+  timeout 5 adb shell dumpsys window displays | grep -E "$pattern" >/dev/null
+}
+ip_y=$((tab + 210))
+adb shell input tap 330 "$ip_y"
+wait_for_keyboard true
+adb shell input text "192.0.2.7"
+adb exec-out screencap -p > keyboard.png
+adb shell input keyevent KEYCODE_BACK
+wait_for_keyboard false
+# Android can dismiss the keyboard without changing egui focus. Tapping the
+# same IP field again must reopen it without changing views or accounts.
+adb shell input tap 330 "$ip_y"
+wait_for_keyboard true
+adb shell input keyevent KEYCODE_BACK
+wait_for_keyboard false
 adb shell input tap 810 "$header"
 sleep 3
 adb exec-out screencap -p > dashboard.png

@@ -32,7 +32,6 @@ pub(super) struct Session {
     pub raw_stream: bool,
     pub user: String,
     pub observer: bool,
-    #[cfg(any(test, target_os = "android"))]
     pub fingerprint: String,
     // Serialize the short authentication phase only. After one failure invalidate
     // credentials so background requests cannot repeatedly try a rejected password.
@@ -169,7 +168,6 @@ impl Session {
             raw_stream,
             user,
             observer,
-            #[cfg(any(test, target_os = "android"))]
             fingerprint: _fingerprint,
             auth: auth.map(|auth| Mutex::new(Some(auth))),
         }

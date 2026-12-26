@@ -49,7 +49,7 @@ impl Directory {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct CopyInfo {
     name: String,
     bytes: u64,
@@ -113,7 +113,7 @@ impl List {
             })
     }
 
-    fn ui(&mut self, ui: &mut Ui) {
+    fn ui(&mut self, ui: &mut Ui, requested: &mut Option<serde_json::Value>) {
         ui.small("Ce dossier de DockPilot peut contenir des originaux non masqués et des exports de plusieurs serveurs. La suppression est définitive sur ce téléphone. Le serveur et les autres copies restent intacts.");
         if !self.message.is_empty() {
             ui.label(self.message);
@@ -138,13 +138,9 @@ impl List {
                 )
                 .clicked()
             {
-                let result = super::download_directory()
-                    .ok_or(BLOCKED)
-                    .and_then(|path| delete(&path, item, &self.answer));
-                *self = Self::refresh();
-                if self.message.is_empty() {
-                    self.message = result.err().unwrap_or("Copie locale supprimée.");
-                }
+                *requested = Some(serde_json::json!({"item":item,"answer":self.answer}));
+                self.answer.clear();
+                self.selected = None;
             }
             return;
         }
@@ -172,20 +168,35 @@ impl List {
     }
 }
 
-pub(crate) fn local_copies(ui: &mut Ui, t: Theme, demo: bool) {
-    if demo {
+pub(crate) fn remove_copy(p: &serde_json::Value) -> Result<(), &'static str> {
+    let item: CopyInfo = serde_json::from_value(p["item"].clone()).map_err(|_| CHANGED)?;
+    delete(
+        &super::download_directory().ok_or(BLOCKED)?,
+        &item,
+        p["answer"].as_str().ok_or(CHANGED)?,
+    )
+}
+pub(crate) fn local_copies(ui: &mut Ui, t: Theme, pilot: &mut crate::Pilot) {
+    if pilot.demo() {
         return;
     }
+    let mut requested = None;
     mobile::card(ui, t, |ui| {
         let id = ui.make_persistent_id("android-local-downloads");
         let mut state = ui.data_mut(|d| d.remove_temp::<List>(id));
         let panel = ui.collapsing("Téléchargements locaux", |ui| {
-            state.get_or_insert_with(List::refresh).ui(ui);
+            state
+                .get_or_insert_with(List::refresh)
+                .ui(ui, &mut requested);
         });
-        if panel.body_returned.is_some()
+        if requested.is_none()
+            && panel.body_returned.is_some()
             && let Some(list) = state
         {
             ui.data_mut(|d| d.insert_temp(id, list));
         }
     });
+    if let Some(p) = requested {
+        pilot.call("removeCopy", p);
+    }
 }

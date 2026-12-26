@@ -80,6 +80,7 @@ impl Access {
                 | "composeMigrate"
                 | "updateContainer"
                 | "sshRootSet"
+                | "apiInstall"
                 | "operations"
                 | "recovery"
         ) || (op == "collector" && p["action"] != "status");
@@ -106,7 +107,7 @@ impl Access {
         Ok(flight)
     }
 }
-impl Remote {
+impl super::SshRemote {
     pub(crate) fn is_observer(&self) -> bool {
         self.access.last_input.is_none()
     }
@@ -116,10 +117,13 @@ impl Remote {
     pub(crate) fn activity(&self) {
         self.access.expired(true);
     }
+}
+impl Remote {
     pub(crate) async fn watch_admin(remote: std::sync::Weak<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let Some(r) = remote.upgrade() else { break };
+            let Self::Ssh(r) = r.as_ref() else { break };
             if r.is_closed() || r.is_observer() {
                 break;
             }

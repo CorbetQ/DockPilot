@@ -5,6 +5,8 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+dockpilot-api = { path = "../api" }
+sha2 = "0.10"
 egui_extras = {version = "0.33",features=["image","svg","syntect"]}
 image = { version = "0.25", default-features = false, features=["png"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "key-ecdsa", "key-rsa", "key-encryption"] }
@@ -39,11 +41,9 @@ eframe = { version = "0.33", default-features = false, features = ["default_font
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu"] }
 wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
 
-[target.'cfg(any(windows, target_os = "android"))'.dependencies]
-sha2 = "0.10"
-
-[dev-dependencies]
-sha2 = "0.10"
+windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_System_WinRT", "Win32_Foundation"] }
+windows-future = "0.3"
+raw-window-handle = "0.6"
 
 [build-dependencies]
 sha2 = "0.10"

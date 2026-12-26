@@ -5,6 +5,7 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+dockpilot-api = { path = "../api" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,3 +18,9 @@ rusqlite = {version = "0.41", features = ["bundled"]}
 sha2 = "0.10"
 saphyr-parser = "0.4.1"
 semver = "1"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.4"
+zeroize = "1"
+subtle = "2.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring","crypto"] }

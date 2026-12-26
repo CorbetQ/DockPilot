@@ -29,6 +29,22 @@ impl Pilot {
         if self.demo() {
             return;
         }
+        if self.on_api() {
+            ui.small(
+                "Accès par API HTTPS en lecture seule. Déconnectez-vous pour administrer en SSH.",
+            );
+            if mobile::action(ui, "Passer à SSH", None) {
+                self.ask(
+                    "Passer à SSH ?",
+                    "La session API sera révoquée. Reconnectez-vous avec un compte SSH.",
+                    "Continuer",
+                    "changeLogin",
+                    V::Null,
+                    false,
+                );
+            }
+            return;
+        }
         ui.label(RichText::new(self.login_target()).strong());
         ui.small(if self.form.access==access::Mode::Observe {
             "Lecture seule côté serveur. Les commandes administratives et le terminal exigent une nouvelle connexion."

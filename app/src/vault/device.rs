@@ -182,10 +182,42 @@ impl Vault {
 }
 
 impl Pilot {
+    /// Android takes focus for its system prompt. We suppress the usual
+    /// focus lock while it owns the screen, but the activity could also have
+    /// been put in the background. A failed prompt cannot unlock a saved
+    /// session. Wait for an explicit unlock instead of starting another prompt.
+    pub(crate) fn lock_after_failed_action(&mut self, message: &str) {
+        self.form.clear_credentials();
+        self.state.api_setup.conceal();
+        if let Some(drawer) = &mut self.state.drawer {
+            drawer.reveal = false;
+        }
+        if let Some(editor) = &mut self.state.editor {
+            editor.conceal();
+        }
+        if let Some(confirm) = &mut self.state.confirm {
+            confirm.reveal = false;
+        }
+        // Drop text field undo history and focus, while keeping edited
+        // Compose documents in their own application state.
+        self.ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+            memory.data.clear();
+        });
+        if self.vault.protected {
+            self.vault.locked = true;
+            self.vault.auto_open = false;
+            self.vault.error = message.to_owned();
+        }
+    }
+
     pub(crate) fn protect_sensitive_window(&mut self) {
         let f = &self.form;
         let need = !self.demo()
-            && (self.state.remote.is_some()
+            && (self.api.open
+                || self.state.remote.is_some()
                 || self.vault.saved
                 || self.vault.enrolled
                 || f.loading

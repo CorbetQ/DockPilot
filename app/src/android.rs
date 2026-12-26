@@ -8,10 +8,11 @@ use jni::{
 use std::{cell::RefCell, io::Read, path::PathBuf, sync::OnceLock};
 
 mod insets;
+mod keyboard;
 pub(crate) use insets::fit_screen;
 pub mod biometric;
 mod copies;
-pub(crate) use copies::local_copies;
+pub(crate) use copies::{local_copies, remove_copy};
 mod local;
 mod notifications;
 pub use local::{pick_ssh_key, take_ssh_key, tap};
@@ -40,7 +41,10 @@ fn android_main(app: AndroidApp) {
     if let Err(e) = eframe::run_native(
         "DockPilot",
         options,
-        Box::new(|cc| Ok(Box::new(super::Pilot::new(&cc.egui_ctx)))),
+        Box::new(|cc| {
+            keyboard::install(&cc.egui_ctx);
+            Ok(Box::new(super::Pilot::new(&cc.egui_ctx)))
+        }),
     ) {
         eprintln!("DockPilot initialization failed: {e}");
     }

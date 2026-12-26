@@ -1,5 +1,6 @@
 //! One authenticated SSH transport, with separate channels for each request,
 //! the interactive terminal and the lifetime of the temporary Linux agent.
+pub(crate) mod api;
 mod elevation;
 mod files;
 pub(crate) use files::redact;
@@ -531,7 +532,7 @@ async fn stop_guard(mut guard: SshChannel) {
 async fn deploy(
     ssh: Session,
     #[cfg(any(test, not(target_os = "android")))] agents: &Path,
-) -> Result<Remote> {
+) -> Result<SshRemote> {
     if ssh.observer {
         // The observer never uploads code or invokes a general-purpose shell.
         // An SSH ForceCommand can bind the account to this exact operation.
@@ -544,7 +545,7 @@ async fn deploy(
             hello["value"]["role"] == "observer" && hello["value"]["protocol"] == 1,
             "Agent de lecture incompatible. Vérifiez l’installation serveur."
         );
-        return Ok(Remote {
+        return Ok(SshRemote {
             ssh,
             agent: OBSERVER.into(),
             guard: Mutex::new(None),
@@ -596,7 +597,7 @@ test -x {dir}/agent"#,
         stop_guard(guard).await;
         return Err(e.context("Transfert de l’auxiliaire impossible. Vérifiez les droits et l’espace disponible dans le répertoire personnel SSH."));
     }
-    Ok(Remote {
+    Ok(SshRemote {
         ssh,
         agent: format!(r#"cd "$HOME" && exec ./{dir}/agent"#),
         guard: Mutex::new(Some(guard)),
@@ -612,7 +613,7 @@ pub async fn connect(
 ) -> Result<Remote> {
     let session = login(p, verify, &settings_path()?).await?;
     #[cfg(all(target_os = "android", not(test)))]
-    return deploy(session).await;
+    return deploy(session).await.map(|r| Remote::Ssh(Box::new(r)));
     #[cfg(any(test, not(target_os = "android")))]
     {
         let exe = std::env::current_exe()?;
@@ -620,11 +621,17 @@ pub async fn connect(
             .parent()
             .context("Dossier de l’application introuvable.")?
             .join("agents");
-        deploy(session, &agents).await
+        deploy(session, &agents)
+            .await
+            .map(|r| Remote::Ssh(Box::new(r)))
     }
 }
 
-pub struct Remote {
+pub enum Remote {
+    Ssh(Box<SshRemote>),
+    Api(Arc<api::Client>),
+}
+pub struct SshRemote {
     ssh: Session,
     agent: String,
     guard: Mutex<Option<SshChannel>>,
@@ -654,8 +661,8 @@ fn dimensions(p: &Value) -> Result<(u32, u32)> {
     Ok((dim("cols")?, dim("rows")?))
 }
 
-impl Remote {
-    #[cfg(any(test, target_os = "android"))]
+impl SshRemote {
+    #[cfg(test)]
     pub fn fingerprint(&self) -> &str {
         &self.ssh.fingerprint
     }
@@ -752,7 +759,7 @@ impl Remote {
             "inventory" | "config" | "storage" | "action" | "recreate" | "composeRead"
             | "composeApply" | "composeMigrate" | "history" | "live" | "collector"
             | "checkUpdates" | "alertSnapshot" | "updateContainer" | "sshRootStatus"
-            | "sshRootSet" | "operations" | "incidents" | "recovery" => {
+            | "sshRootSet" | "apiInstall" | "operations" | "incidents" | "recovery" => {
                 let seconds = match op {
                     "composeApply" if p["action"] == "update" => 6 * 3600,
                     "composeApply" | "recreate" => 900,

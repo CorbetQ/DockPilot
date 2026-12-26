@@ -1,17 +1,17 @@
 //! Bind each profile version to a fresh, non-exportable AndroidKeyStore key.
 //! Android authenticates a specific cipher operation. A prompt result without
-//! that same cipher never authorizes reading or writing a profile.
+//! that same cipher never authorizes reading or writing a profile. Sensitive
+//! actions use a different key, no stored credential and no reusable grant.
+mod approval;
 use super::{ACTIVITY, on_activity, with_activity};
+use approval::{Approval, CANCELLED, TIMEOUT};
 use jni::{
     Env, EnvUnowned, JValue, JavaVM,
     errors::Result as JniResult,
     jni_sig, jni_str,
     objects::{Global, JByteArray, JClass, JObject, JObjectArray, JString},
 };
-use std::{
-    sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::{Zeroize, Zeroizing};
 
 const STRONG: i32 = 15; // BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -20,15 +20,14 @@ const FORMAT: &[u8] = b"DPB1";
 const NONCE: usize = 12;
 const TAG: usize = 16;
 const MAX_PROFILE: usize = 4 * 1024 * 1024;
-const MAX_WAIT: Duration = Duration::from_secs(120);
+const ACTION_KEY: &str = "com.corbetq.dockpilot.action.v1";
+const ACTION_ERROR: &str = "Impossible de confirmer cette action. Aucune modification envoyée.";
 const UNAVAILABLE: &str =
     "Biométrie forte indisponible. Android 11 et un capteur compatible configuré sont nécessaires.";
 const KEY_ERROR: &str =
     "Clé biométrique absente ou invalidée. Reconnectez-vous par SSH pour réenregistrer ce profil.";
 const OPEN_ERROR: &str = "Impossible de déverrouiller ce profil. Reconnectez-vous par SSH.";
 const SAVE_ERROR: &str = "Impossible de protéger ce profil avec la biométrie.";
-const CANCELLED: &str = "Authentification biométrique annulée.";
-const TIMEOUT: &str = "Délai de vérification biométrique dépassé.";
 
 type SharedObject = Global<JObject<'static>>;
 
@@ -39,12 +38,10 @@ struct Prompt {
 }
 
 struct Request {
-    prompt: Arc<Prompt>,
-    id: String,
+    approval: Approval<Prompt>,
+    profile: Option<String>,
     encrypting: bool,
     input: Zeroizing<Vec<u8>>,
-    started: Instant,
-    approval: Option<Result<(), &'static str>>,
 }
 
 // Exactly one pending operation. The Java callback can arrive after cancellation,
@@ -145,12 +142,14 @@ pub fn remove_key(id: &str) -> Result<(), String> {
         .map_err(|_| "Impossible de supprimer la clé du profil dans Android.".to_owned())
 }
 
-fn generate<'a>(env: &mut Env<'a>, name: &JString<'_>) -> JniResult<JObject<'a>> {
+fn generate<'a>(env: &mut Env<'a>, name: &JString<'_>, action: bool) -> JniResult<JObject<'a>> {
+    // Action keys only encrypt the operation digest. They cannot open any profile.
+    let purposes = if action { 1 } else { 3 }; // ENCRYPT or ENCRYPT | DECRYPT
     let builder = env.new_object(
         jni_str!("android/security/keystore/KeyGenParameterSpec$Builder"),
         jni_sig!("(Ljava/lang/String;I)V"),
-        &[JValue::Object(name), JValue::Int(3)],
-    )?; // ENCRYPT | DECRYPT
+        &[JValue::Object(name), JValue::Int(purposes)],
+    )?;
     env.call_method(
         &builder,
         jni_str!("setKeySize"),
@@ -231,6 +230,7 @@ fn prepare(
     nonce: Option<&[u8]>,
     created: &mut bool,
 ) -> JniResult<Option<Prompt>> {
+    let action = name == ACTION_KEY;
     let store = keystore(env)?;
     let name = env.new_string(name)?;
     let present = env
@@ -241,8 +241,10 @@ fn prepare(
             &[JValue::Object(&name)],
         )?
         .z()?;
-    // Never replace an existing key on save or create a missing key on read.
-    if present != nonce.is_some() {
+    // Never replace a profile key on save or create a missing key on read.
+    // Replace only our dedicated action key at the next confirmation, even
+    // after a process crash. No action ciphertext needs to survive the prompt.
+    if (!action && present != nonce.is_some()) || (action && nonce.is_some()) {
         return Ok(None);
     }
     let transform = env.new_string("AES/GCM/NoPadding")?;
@@ -283,7 +285,7 @@ fn prepare(
             ],
         )?;
     } else {
-        let key = generate(env, &name)?;
+        let key = generate(env, &name, action)?;
         *created = true;
         // Keystore generates the IV. Never accept caller-selected encryption IVs.
         env.call_method(
@@ -326,7 +328,7 @@ fn prepare(
     }))
 }
 
-fn show(env: &mut Env<'_>, ctx: &JObject<'_>, prompt: &Prompt, encrypting: bool) -> JniResult<()> {
+fn show(env: &mut Env<'_>, ctx: &JObject<'_>, prompt: &Prompt, title: &str) -> JniResult<()> {
     let executor = env
         .call_method(
             ctx,
@@ -340,11 +342,7 @@ fn show(env: &mut Env<'_>, ctx: &JObject<'_>, prompt: &Prompt, encrypting: bool)
         jni_sig!("(Landroid/content/Context;)V"),
         &[JValue::Object(ctx)],
     )?;
-    let title = env.new_string(if encrypting {
-        "Protéger le profil SSH"
-    } else {
-        "Déverrouiller le profil SSH"
-    })?;
+    let title = env.new_string(title)?;
     env.call_method(
         &builder,
         jni_str!("setTitle"),
@@ -400,7 +398,7 @@ pub fn encrypt(id: &str, plaintext: Vec<u8>) -> Result<(), String> {
     if input.is_empty() || input.len() > MAX_PROFILE {
         return Err("Taille du profil incorrecte.".into());
     }
-    begin(id, input, None)
+    begin(Some(id), input, None, "Protéger le profil SSH").map(drop)
 }
 
 pub fn decrypt(id: &str, blob: &[u8]) -> Result<(), String> {
@@ -409,11 +407,55 @@ pub fn decrypt(id: &str, blob: &[u8]) -> Result<(), String> {
         return Err(OPEN_ERROR.into());
     }
     let (nonce, input) = body.split_at(NONCE);
-    begin(id, Zeroizing::new(input.to_vec()), Some(nonce))
+    begin(
+        Some(id),
+        Zeroizing::new(input.to_vec()),
+        Some(nonce),
+        "Déverrouiller le profil SSH",
+    )
+    .map(drop)
 }
 
-fn begin(id: &str, input: Zeroizing<Vec<u8>>, nonce: Option<&[u8]>) -> Result<(), String> {
-    let name = alias(id)?;
+/// A non-clonable handle to one prompt. Dropping the pending UI operation
+/// cancels its own Android prompt, never a later operation or a vault request.
+#[must_use]
+pub(crate) struct Action(Arc<Prompt>);
+
+impl Drop for Action {
+    fn drop(&mut self) {
+        cancel_for(Some(&self.0));
+    }
+}
+
+/// Bind the prompt to the exact session, operation and immutable arguments.
+/// The title must be a short local label. Never put secrets in system UI.
+pub(crate) fn start_action(title: &str, binding: &[u8]) -> Result<Action, String> {
+    if title.trim().is_empty()
+        || title.chars().count() > 96
+        || title.chars().any(char::is_control)
+        || binding.is_empty()
+    {
+        return Err(ACTION_ERROR.into());
+    }
+    let input = Zeroizing::new(approval::digest(binding).to_vec());
+    begin(None, input, None, title).map(Action)
+}
+
+/// Call on return to the foreground. An expired or stale ticket always fails.
+pub(crate) fn poll_action(ticket: &Action, binding: &[u8]) -> Option<Result<(), String>> {
+    consume(Some(&ticket.0), Some(binding)).map(|result| result.map(drop))
+}
+
+fn begin(
+    profile: Option<&str>,
+    input: Zeroizing<Vec<u8>>,
+    nonce: Option<&[u8]>,
+    title: &str,
+) -> Result<Arc<Prompt>, String> {
+    let name = match profile {
+        Some(id) => alias(id)?,
+        None => ACTION_KEY.to_owned(),
+    };
     let mut slot = request();
     if slot.is_some() {
         return Err("Une vérification biométrique est déjà en cours.".into());
@@ -426,48 +468,53 @@ fn begin(id: &str, input: Zeroizing<Vec<u8>>, nonce: Option<&[u8]>) -> Result<()
         if !available(env, ctx)? {
             return Ok(None);
         }
-        error = if encrypting { SAVE_ERROR } else { KEY_ERROR };
+        error = if profile.is_none() {
+            ACTION_ERROR
+        } else if encrypting {
+            SAVE_ERROR
+        } else {
+            KEY_ERROR
+        };
         prepare(env, ctx, &name, nonce, &mut created)
     })
     .flatten();
     let Some(prompt) = prepared else {
-        if created {
+        if created && let Some(id) = profile {
             let _ = remove_key(id);
         }
         return Err(error.into());
     };
     let prompt = Arc::new(prompt);
     *slot = Some(Request {
-        prompt: prompt.clone(),
-        id: id.to_owned(),
+        approval: Approval::new(prompt.clone(), profile.is_none()),
+        profile: profile.map(str::to_owned),
         input,
         encrypting,
-        started: Instant::now(),
-        approval: None,
     });
     drop(slot);
     let activity = app.clone();
+    let ticket = prompt.clone();
+    let title = title.to_owned();
     app.run_on_java_main_thread(Box::new(move || {
-        if !request()
-            .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.prompt, &prompt))
-        {
+        if !request().as_ref().is_some_and(|job| {
+            Arc::ptr_eq(&job.approval.prompt, &prompt) && !job.approval.expired()
+        }) {
             return;
         }
-        if with_activity(&activity, |env, ctx| show(env, ctx, &prompt, encrypting)).is_none()
+        if with_activity(&activity, |env, ctx| show(env, ctx, &prompt, &title)).is_none()
             && let Some(job) = request().as_mut()
-            && Arc::ptr_eq(&job.prompt, &prompt)
+            && Arc::ptr_eq(&job.approval.prompt, &prompt)
         {
             job.reject(UNAVAILABLE);
         }
     }));
-    Ok(())
+    Ok(ticket)
 }
 
 impl Request {
     fn reject(&mut self, error: &'static str) {
         self.input.zeroize();
-        self.approval = Some(Err(error));
+        self.approval.complete(Err(error));
     }
 
     fn abort(&mut self) {
@@ -475,7 +522,7 @@ impl Request {
         let _ = JavaVM::singleton().and_then(|vm| {
             vm.attach_current_thread(|env| -> JniResult<()> {
                 env.call_method(
-                    &self.prompt.signal,
+                    &self.approval.prompt.signal,
                     jni_str!("cancel"),
                     jni_sig!("()V"),
                     &[],
@@ -483,15 +530,21 @@ impl Request {
                 Ok(())
             })
         });
-        if self.encrypting {
-            let _ = remove_key(&self.id);
+        if self.encrypting
+            && let Some(id) = &self.profile
+        {
+            let _ = remove_key(id);
         }
     }
 }
 
 pub fn cancel() {
+    cancel_for(None);
+}
+
+fn cancel_for(ticket: Option<&Arc<Prompt>>) {
     // Release the lock before cancellation can dispatch a terminal callback.
-    let old = request().take();
+    let old = request().take_if(|job| job.approval.belongs_to(ticket));
     if let Some(mut job) = old {
         job.abort();
     }
@@ -500,13 +553,18 @@ pub fn cancel() {
 /// Consume an approved operation once, off the Java main thread. The caller
 /// takes ownership of the plaintext on successful decryption and must erase it.
 pub fn poll() -> Option<Result<Vec<u8>, String>> {
+    consume(None, None)
+}
+
+fn consume(
+    ticket: Option<&Arc<Prompt>>,
+    binding: Option<&[u8]>,
+) -> Option<Result<Vec<u8>, String>> {
     let mut slot = request();
-    let job = slot.as_mut()?;
-    let approval = if job.started.elapsed() >= MAX_WAIT {
-        Err(TIMEOUT)
-    } else {
-        job.approval.take()?
+    let Some(job) = slot.as_mut().filter(|job| job.approval.belongs_to(ticket)) else {
+        return ticket.map(|_| Err(CANCELLED.into()));
     };
+    let approval = job.approval.take(&job.input, binding)?;
     let mut job = slot.take()?;
     drop(slot);
     let output = approval.and_then(|_| {
@@ -514,12 +572,18 @@ pub fn poll() -> Option<Result<Vec<u8>, String>> {
             .and_then(|vm| vm.attach_current_thread(|env| finish(env, &job)))
             .ok()
             .flatten()
-            .ok_or(if job.encrypting {
+            .ok_or(if ticket.is_some() {
+                ACTION_ERROR
+            } else if job.encrypting {
                 SAVE_ERROR
             } else {
                 OPEN_ERROR
             })
     });
+    if ticket.is_some() && job.approval.expired() {
+        job.abort();
+        return Some(Err(TIMEOUT.into()));
+    }
     if output.is_err() {
         job.abort();
     }
@@ -540,7 +604,7 @@ fn wipe(env: &mut Env<'_>, bytes: &JObject<'_>) -> JniResult<()> {
 }
 
 fn finish(env: &mut Env<'_>, job: &Request) -> JniResult<Option<Vec<u8>>> {
-    let cipher = &job.prompt.cipher;
+    let cipher = &job.approval.prompt.cipher;
     let iv = env
         .call_method(cipher, jni_str!("getIV"), jni_sig!("()[B"), &[])?
         .l()?;
@@ -548,7 +612,11 @@ fn finish(env: &mut Env<'_>, job: &Request) -> JniResult<Option<Vec<u8>>> {
     if iv.len() != NONCE {
         return Ok(None);
     }
-    let aad = env.byte_array_from_slice(format!("DockPilot/profile/v1/{}", job.id).as_bytes())?;
+    let aad = if let Some(id) = &job.profile {
+        env.byte_array_from_slice(format!("DockPilot/profile/v1/{id}").as_bytes())?
+    } else {
+        env.byte_array_from_slice(b"DockPilot/action/v1")?
+    };
     env.call_method(
         cipher,
         jni_str!("updateAAD"),
@@ -580,6 +648,11 @@ fn finish(env: &mut Env<'_>, job: &Request) -> JniResult<Option<Vec<u8>>> {
     let output = env.convert_byte_array(result)?;
     if output.len() != job.input.len() + TAG {
         return Ok(None);
+    }
+    if job.profile.is_none() {
+        // Successful doFinal under an auth-per-use key is the proof. Neither
+        // ciphertext nor an exportable bearer token leaves this device.
+        return Ok(Some(Vec::new()));
     }
     Ok(Some([FORMAT, &iv, &output].concat()))
 }
@@ -627,14 +700,14 @@ fn terminal(
     raw.with_env(|env| -> JniResult<()> {
         let mut slot = request();
         if let Some(job) = slot.as_mut()
-            && job.approval.is_none()
-            && env.is_same_object(&callback, &job.prompt.callback)?
+            && job.approval.pending()
+            && env.is_same_object(&callback, &job.approval.prompt.callback)?
         {
             match outcome {
                 Err(message) => job.reject(message),
                 Ok(result) => {
-                    if check_result(env, &result, &job.prompt).unwrap_or(false) {
-                        job.approval = Some(Ok(()));
+                    if check_result(env, &result, &job.approval.prompt).unwrap_or(false) {
+                        job.approval.complete(Ok(()));
                     } else {
                         env.exception_clear();
                         job.reject(UNAVAILABLE);
