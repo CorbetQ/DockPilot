@@ -131,6 +131,8 @@ fn capture(name: &str, demo: bool, width: usize, height: usize) {
             app.process();
             app.scan_images(None);
         }
+    } else if name.contains("api-login") {
+        app.api.open = true;
     } else if name.contains("access") {
         app.form.user = "alex".into();
         app.form.choose_access = name.contains("methods");
@@ -308,4 +310,11 @@ fn migration_snapshots() {
     capture("android-migration-plan.png", true, 390, 844);
     capture("android-migration-small.png", true, 320, 640);
     capture("desktop-migration-plan.png", true, WIDTH, HEIGHT);
+}
+
+#[test]
+#[ignore = "Creates API login previews"]
+fn api_login_snapshots() {
+    capture("api-login-mobile.png", false, 390, 844);
+    capture("api-login-desktop.png", false, WIDTH, HEIGHT);
 }

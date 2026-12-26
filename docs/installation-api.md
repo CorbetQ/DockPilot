@@ -15,6 +15,8 @@ Cette option permet de consulter le serveur sans transmettre de mot de passe SSH
 
 Dans la session SSH d’administration, ouvrez **Paramètres → API de supervision → Installer ou actualiser l’API HTTPS**. Indiquez l’IP privée et le port, choisissez **Configurer l’API**, puis confirmez. Activez **Afficher le mot de passe provisoire** et conservez-le dans un gestionnaire de mots de passe. L’écran l’efface au bout de cinq minutes. **Retenir l’adresse et l’empreinte** facilite la prochaine connexion sans enregistrer le mot de passe.
 
+Sur le même appareil, **Quitter SSH et passer à l’API** transmet l’adresse, l’empreinte et le secret provisoire directement au formulaire. Ce raccourci ferme la session d’administration. La saisie du nouveau mot de passe reste obligatoire.
+
 L’installation et les changements de mot de passe depuis DockPilot demandent une validation locale par biométrie forte sous Android ou Windows Hello sur PC. Windows peut proposer le code confidentiel. Le serveur ne reçoit pas la biométrie. Un autre client HTTPS possédant le mot de passe actuel peut aussi le modifier. Protégez donc ce secret même sur un appareil équipé d’un lecteur d’empreintes.
 
 Pour installer depuis la console, exécutez la commande suivante sur le serveur avec l’agent Linux de la nouvelle version. L’exemple suppose un collecteur déjà actualisé. Contrôlez l’origine du binaire avant toute exécution avec les droits root. Un ancien collecteur peut ne pas connaître `api-install`.

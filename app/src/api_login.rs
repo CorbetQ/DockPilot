@@ -15,6 +15,7 @@ pub(super) struct Form {
     confirm: Zeroizing<String>,
     change: bool,
     remember: bool,
+    bound: bool,
 }
 
 #[derive(Default)]
@@ -40,6 +41,66 @@ impl Setup {
     }
 }
 
+impl Form {
+    fn paired(profile: Profile, secret: Option<Zeroizing<String>>) -> Self {
+        Self {
+            open: true,
+            bound: true,
+            change: secret.is_some(),
+            password: secret.unwrap_or_default(),
+            host: profile.address.ip().to_string(),
+            port: profile.address.port().to_string(),
+            pin: profile.pin,
+            remember: true,
+            ..Default::default()
+        }
+    }
+
+    fn fields(&mut self, ui: &mut Ui, loading: bool, error: &mut String, t: Theme) -> bool {
+        let f = self;
+        ui.set_width((ui.available_width() - 2.).max(100.));
+        ui.spacing_mut().item_spacing = vec2(8., 8.);
+        heading(ui, "API HTTPS · Lecture seule");
+        ui.small("Le compte admin de DockPilot est indépendant du compte Linux.");
+        let mut submit = false;
+        ui.add_enabled_ui(!loading,|ui|{
+            if f.bound {
+                ui.label(format!("Serveur vérifié · {} · port {}",f.host,f.port));
+                ui.collapsing("Empreinte SHA-256",|ui|{
+                    ui.add(Label::new(RichText::new(&f.pin).monospace()).wrap());
+                });
+            } else {
+                ui.small("Activez l’API dans Paramètres via SSH. Vérifiez l’empreinte sur le serveur avant de saisir votre mot de passe.");
+                entry(ui,"Adresse IP",&mut f.host,"192.168.1.42",false);
+                entry(ui,"Port HTTPS",&mut f.port,"9443",false);
+                entry(ui,"Empreinte SHA-256 du certificat",&mut f.pin,"Fournie lors de l’activation",false);
+                #[cfg(target_os="android")]
+                if btn(ui,"Coller l’empreinte")&&let Some(pin)=android::paste(){f.pin=pin;}
+            }
+            let label=if f.change{"Mot de passe actuel ou provisoire"}else{"Mot de passe API · admin"};
+            entry(ui,label,&mut f.password,"",true);
+            #[cfg(target_os="android")]
+            if btn(ui,"Coller le mot de passe")&&let Some(pwd)=android::paste(){f.password=Zeroizing::new(pwd);}
+            if f.change{
+               entry(ui,"Nouveau mot de passe",&mut f.new,"15 caractères minimum",true);
+               entry(ui,"Confirmer le mot de passe",&mut f.confirm,"",true);
+               ui.small("Toutes les sessions API seront révoquées. Validez le changement sur cet appareil.");
+            }
+            let caption=if f.change{"Revenir à la connexion"}else{"Changer le mot de passe"};
+            if ui.link(caption).clicked(){
+              f.change = !f.change;
+              f.new=Default::default();
+              f.confirm=Default::default();
+              error.clear();
+            }
+            ui.checkbox(&mut f.remember,"Retenir seulement l’adresse et l’empreinte");
+            if !error.is_empty(){ui.colored_label(t.danger(),error.as_str());}
+            let label=if loading{"Connexion…"}else if f.change{"Changer et se connecter"}else{"Se connecter à l’API"};
+            submit=mobile::action(ui,label,Some(BLUE));
+        });
+        submit
+    }
+}
 impl Pilot {
     pub(super) fn on_api(&self) -> bool {
         self.state.remote.as_ref().is_some_and(|r| r.is_api())
@@ -133,6 +194,7 @@ impl Pilot {
         match result {
             Err(e) => self.form.error = e,
             Ok(Outcome::Change(password)) => {
+                self.api.bound = true;
                 self.api.change = true;
                 self.api.password = password;
                 self.form.error="Première connexion. Choisissez un mot de passe personnel avant de consulter le serveur.".into();
@@ -171,46 +233,34 @@ impl Pilot {
         let mut back = false;
         let mut submit = false;
         let f = &mut self.api;
-        CentralPanel::default().frame(Frame::new().fill(t.bg)).show(ctx,|ui|{
-       let bounds=ctx.content_rect().shrink2(vec2(16.,0.));
-       let w=bounds.width().min(480.);
-       let mut view=child(ui,Rect::from_center_size(bounds.center(),vec2(w,bounds.height())),"api-login");
-       ScrollArea::vertical().auto_shrink([false,false]).show(&mut view,|ui|{
-          ui.set_width(w);
-          let header=ui.allocate_space(vec2(w,62.)).1;
-          brand(ui,t,header.left_center()-vec2(0.,18.));
-          back=ui.put(Rect::from_center_size(header.right_center()-vec2(52.,0.),vec2(104.,44.)),Button::new("Retour SSH")).clicked()&&!self.form.loading;
-          t.panel().inner_margin(16).show(ui,|ui|{
-             ui.set_width((w-34.).max(100.));
-             ui.spacing_mut().item_spacing=vec2(8.,8.);
-             heading(ui,"API HTTPS · Lecture seule");
-             ui.small("Compte admin de DockPilot, indépendant du compte Linux. Activez l’API depuis Paramètres en administration SSH.");
-             ui.add_enabled_ui(!self.form.loading,|ui|{
-                entry(ui,"Adresse IP",&mut f.host,"192.168.1.42",false);
-                entry(ui,"Port HTTPS",&mut f.port,"9443",false);
-                entry(ui,"Empreinte SHA-256 du certificat",&mut f.pin,"Fournie lors de l’activation",false);
-                #[cfg(target_os="android")]
-                if btn(ui,"Coller l’empreinte")&&let Some(pin)=android::paste(){f.pin=pin;}
-                ui.small("Vérifiez l’empreinte sur le serveur ou dans la session SSH de confiance.");
-                entry(ui,if f.change{"Mot de passe actuel ou provisoire"}else{"Mot de passe API · admin"},&mut f.password,"",true);
-                #[cfg(target_os="android")]
-                if btn(ui,"Coller le mot de passe")&&let Some(pwd)=android::paste(){f.password=Zeroizing::new(pwd);}
-                if f.change{
-                   entry(ui,"Nouveau mot de passe",&mut f.new,"15 caractères minimum",true);
-                   entry(ui,"Confirmer le mot de passe",&mut f.confirm,"",true);
-                   ui.small("Toutes les sessions API seront révoquées. Validez le changement sur cet appareil.");
-                }
-                if ui.link(if f.change{"Revenir à la connexion"}else{"Changer le mot de passe"}).clicked(){
-                  f.change = !f.change;f.new=Default::default();f.confirm=Default::default();self.form.error.clear();
-                }
-                ui.checkbox(&mut f.remember,"Retenir seulement l’adresse et l’empreinte");
-                if !self.form.error.is_empty(){ui.colored_label(t.danger(),&self.form.error);}
-                submit=mobile::action(ui,if self.form.loading{"Connexion…"}else if f.change{"Changer et se connecter"}else{"Se connecter à l’API"},Some(BLUE));
-             });
-          });
-          ui.add_space(24.);
-       });
-    });
+        CentralPanel::default()
+            .frame(Frame::new().fill(t.bg))
+            .show(ctx, |ui| {
+                let bounds = ctx.content_rect().shrink2(vec2(16., 0.));
+                let w = bounds.width().min(480.);
+                let mut view = child(
+                    ui,
+                    Rect::from_center_size(bounds.center(), vec2(w, bounds.height())),
+                    "api-login",
+                );
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(&mut view, |ui| {
+                        ui.set_width(w);
+                        let header = ui.allocate_space(vec2(w, 62.)).1;
+                        brand(ui, t, header.left_center() - vec2(0., 18.));
+                        let rect = Rect::from_center_size(
+                            header.right_center() - vec2(52., 0.),
+                            vec2(104., 44.),
+                        );
+                        back =
+                            ui.put(rect, Button::new("Retour SSH")).clicked() && !self.form.loading;
+                        t.panel().inner_margin(16).show(ui, |ui| {
+                            submit = f.fields(ui, self.form.loading, &mut self.form.error, t);
+                        });
+                        ui.add_space(24.);
+                    });
+            });
         if back {
             self.api = Form::default();
             self.form.error.clear();
@@ -246,6 +296,7 @@ impl Pilot {
         let mut activate = false;
         let mut remember = false;
         let mut dismiss = false;
+        let mut switch = false;
         mobile::card(ui, t, |ui| {
             heading(ui, "API de supervision");
             ui.label("Consultez les mesures et les services sans ouvrir une nouvelle session SSH. Le compte admin de l’API ne peut pas modifier Docker.");
@@ -267,6 +318,10 @@ impl Pilot {
                 } else {
                     ui.small("Le mot de passe a été conservé.");
                 }
+                ui.small("Fermez la session SSH pour continuer en HTTPS sur cet appareil. Le mot de passe provisoire sera transmis directement au formulaire.");
+                ui.add_enabled_ui(!busy, |ui| {
+                    switch = mobile::action(ui, "Quitter SSH et passer à l’API", Some(BLUE));
+                });
                 dismiss = mobile::action(ui, "Fermer et effacer", None);
             } else {
                 ui.collapsing("Installer ou actualiser l’API HTTPS",|ui|{
@@ -279,6 +334,11 @@ impl Pilot {
        });
             }
         });
+        if switch && let Some((profile, secret, _)) = setup.receipt.take() {
+            self.logout("");
+            self.api = Form::paired(profile, secret);
+            return;
+        }
         if dismiss {
             setup.receipt = None;
             setup.conceal();
@@ -303,5 +363,40 @@ impl Pilot {
             let address = SocketAddr::new(ip, port);
             self.ask("Activer l’API HTTPS ?",&format!("DockPilot va créer ou mettre à jour le service systemd et son compte dédié sur {address}. Les clients du réseau pourront joindre ce port. L’opération peut interrompre les sessions API existantes."),"Activer","apiInstall",json!({"address":address,"action":"install"}),false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provisioning_does_not_store_or_expose_bootstrap_in_ssh_fields() {
+        let profile = Profile {
+            address: "[fd12::1]:9443".parse().unwrap(),
+            pin: "ab".repeat(32),
+        };
+        let f = Form::paired(profile, Some(Zeroizing::new("temporary".to_owned())));
+        assert!(f.bound && f.change && f.open);
+        assert_eq!(f.host, "fd12::1");
+        assert_eq!(f.port, "9443");
+        assert_eq!(f.password.as_str(), "temporary");
+        assert!(f.new.is_empty() && f.confirm.is_empty());
+    }
+    #[test]
+    fn a_missing_or_incorrect_identity_cannot_start_login() {
+        let ctx = Context::default();
+        let mut app = Pilot::new(&ctx);
+        app.form = Login::default();
+        app.api = Form {
+            open: true,
+            host: "127.0.0.1".into(),
+            port: "9443".into(),
+            pin: "not valid".into(),
+            password: Zeroizing::new("local".into()),
+            ..Default::default()
+        };
+        app.submit_api();
+        assert!(!app.form.loading && app.form.error.contains("SHA-256"));
+        assert!(app.state.remote.is_none() && app.approval.is_none());
     }
 }

@@ -1,4 +1,10 @@
-# DockPilot 2.7.0 pour Windows et Android ARM64
+# DockPilot 2.8.0-dev.1 pour Windows et Android ARM64
+
+**Version de développement.** L’écran de connexion propose le bouton **API** à côté des profils SSH. La consultation HTTPS est facultative. Pour l’activer depuis une session SSH administrateur, ouvrez **Paramètres → API de supervision**. Consultez le [guide d’installation](docs/installation-api.md) et le [comparatif SSH et API](docs/ssh-ou-api.md).
+
+Les actions sensibles demandent une validation distincte dans DockPilot, notamment le déploiement, la suppression, la modification des réglages serveur, l’ouverture du terminal et le changement du mot de passe API. Prévoyez une biométrie forte sur Android 11 ou ultérieur, ou Windows Hello sur le PC. Windows peut proposer le code PIN. La validation reste locale au client. Les appareils incompatibles conservent la consultation après configuration du compte sur un appareil compatible.
+
+Le clavier Android suit le champ actif même pendant le redimensionnement de l’écran. Un nouvel appui sur le même champ permet de le rouvrir après Retour.
 
 Cette version intègre les corrections de l’audit de la v2.6.0. Les profils existants restent utilisables. Sur une installation neuve, le mode **Lecture** nécessite un [compte dédié](docs/lecture-seule.md). Pour administrer le serveur, utilisez **Direct** ou **Standard puis root**. La [veille autonome](docs/veille.md) et la [restauration d’essai](docs/restauration.md) se configurent depuis les paramètres.
 
@@ -73,8 +79,9 @@ Dans la démo, les modifications restent en mémoire et disparaissent en quittan
 
 | Fonction | Prérequis |
 | --- | --- |
-| Connexion | Linux x86_64 ou ARM64, SSH accessible depuis l’appareil sur le réseau local ou via un VPN |
-| Lecture | Compte SSH dédié, clé et [commande d’observation installée par l’administrateur](docs/lecture-seule.md) |
+| Connexion SSH | Linux x86_64 ou ARM64, SSH accessible depuis l’appareil sur le réseau local ou via un VPN |
+| Lecture par API | Agent de cette version, systemd et port HTTPS sur IP privée, limité par le pare-feu |
+| Lecture par SSH | Compte SSH dédié, clé et [commande d’observation installée par l’administrateur](docs/lecture-seule.md) |
 | Administration | Compte autorisé à gérer Docker directement ou après élévation |
 | Auxiliaire temporaire | Dossier personnel du compte SSH accessible en écriture et autorisant l’exécution, shell compatible et outils usuels dont `uname`, `mktemp`, `cat`, `wc` et `chmod` |
 | Conteneurs | Client Docker et Docker Engine local accessible sur `/var/run/docker.sock` |

@@ -186,8 +186,8 @@ impl Pilot {
             };
             result
         };
-        let Pending { intent, ticket, .. } = self.approval.take().unwrap();
-        drop(ticket);
+        // Drop the native ticket before submitting anything or opening a new prompt.
+        let intent = self.approval.take().unwrap().intent;
         match result {
             Err(message) => {
                 #[cfg(target_os = "android")]

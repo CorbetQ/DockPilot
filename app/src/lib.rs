@@ -948,6 +948,15 @@ impl eframe::App for Pilot {
                 .iter()
                 .any(|e| matches!(e, egui::Event::WindowFocused(false)))
         {
+            // An authenticated terminal is a standing grant to run commands.
+            // End it when the application leaves the foreground. The native
+            // prompt itself takes focus before terminalOpen is dispatched.
+            if self.approval.is_none()
+                && !self.demo()
+                && self.state.drawer.as_ref().is_some_and(|d| d.tab == 2)
+            {
+                self.close_service();
+            }
             self.state.api_setup.conceal();
             self.form.show = false;
             if let Some(drawer) = &mut self.state.drawer {
