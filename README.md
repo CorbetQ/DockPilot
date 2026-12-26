@@ -1,12 +1,14 @@
-# DockPilot 2.8.0-dev.1 pour Windows et Android ARM64
+# DockPilot 2.8.0 pour Windows et Android ARM64
 
-**Version de développement.** L’écran de connexion propose le bouton **API** à côté des profils SSH. La consultation HTTPS est facultative. Pour l’activer depuis une session SSH administrateur, ouvrez **Paramètres → API de supervision**. Consultez le [guide d’installation](docs/installation-api.md) et le [comparatif SSH et API](docs/ssh-ou-api.md).
+**Nouveautés de la version 2.8.0**
+
+L’écran de connexion propose le bouton **API** à côté des profils SSH. La consultation HTTPS est facultative et limitée à la lecture. À la première connexion API, remplacez le mot de passe provisoire du compte `admin` par un mot de passe personnel d’au moins 15 caractères. Pour l’activer depuis une session SSH administrateur, ouvrez **Paramètres → API de supervision**. Consultez le [guide d’installation](docs/installation-api.md) et le [comparatif SSH et API](docs/ssh-ou-api.md).
 
 Les actions sensibles demandent une validation distincte dans DockPilot, notamment le déploiement, la suppression, la modification des réglages serveur, l’ouverture du terminal et le changement du mot de passe API. Prévoyez une biométrie forte sur Android 11 ou ultérieur, ou Windows Hello sur le PC. Windows peut proposer le code PIN. La validation reste locale au client. Les appareils incompatibles conservent la consultation après configuration du compte sur un appareil compatible.
 
 Le clavier Android suit le champ actif même pendant le redimensionnement de l’écran. Un nouvel appui sur le même champ permet de le rouvrir après Retour.
 
-Cette version intègre les corrections de l’audit de la v2.6.0. Les profils existants restent utilisables. Sur une installation neuve, le mode **Lecture** nécessite un [compte dédié](docs/lecture-seule.md). Pour administrer le serveur, utilisez **Direct** ou **Standard puis root**. La [veille autonome](docs/veille.md) et la [restauration d’essai](docs/restauration.md) se configurent depuis les paramètres.
+Les profils SSH existants restent utilisables. Sur une installation neuve, le mode **Lecture** nécessite un [compte dédié](docs/lecture-seule.md). Pour administrer le serveur, utilisez **Direct** ou **Standard puis root**. La [veille autonome](docs/veille.md) et la [restauration d’essai](docs/restauration.md) se configurent depuis les paramètres.
 
 DockPilot permet de surveiller et d’administrer les services Docker d’un serveur Linux depuis un PC ou un téléphone. L’application et ses auxiliaires Linux sont écrits entièrement en Rust. L’interface native utilise egui et eframe. **Démo** sur Android ou **Explorer la démo** sur PC permet de découvrir les commandes sans serveur.
 
@@ -25,13 +27,13 @@ Pour une compilation de `main`, ouvrez [GitHub Actions](https://github.com/Corbe
 
 ### Vérification avec PowerShell
 
-Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. L’exemple utilise la référence de finalisation de la v2.7.0. Pour les autres versions, utilisez le workflow et la référence indiqués dans les notes de publication. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
+Installez une [version récente de GitHub CLI](https://cli.github.com/) et utilisez `gh auth login` si nécessaire. L’exemple utilise la référence de finalisation de la v2.8.0. Pour les autres versions, utilisez le workflow et la référence indiqués dans les notes de publication. Les sommes SHA-256 couvrent le ZIP et l’APK. L’attestation GitHub couvre aussi l’exécutable Windows.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$ref = 'refs/heads/release/v2.7.0'
+$ref = 'refs/heads/release/v2.8.0'
 $repo = 'CorbetQ/DockPilot'
-$workflow = "$repo/.github/workflows/release-v270.yml"
+$workflow = "$repo/.github/workflows/release-v280.yml"
 $zip = 'DockPilot-Windows-ARM64.zip'
 $sums = @(Get-Content -LiteralPath .\SHA256SUMS.txt)
 function Test-DockPilotProvenance([string]$Path) {
